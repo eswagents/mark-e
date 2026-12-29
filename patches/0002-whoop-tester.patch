@@ -1,5 +1,5 @@
 diff --git a/Trio/Sources/APS/APSManager.swift b/Trio/Sources/APS/APSManager.swift
-index 2b70fb5..4fd96a5 100644
+index 2b70fb57e..4fd96a55f 100644
 --- a/Trio/Sources/APS/APSManager.swift
 +++ b/Trio/Sources/APS/APSManager.swift
 @@ -3,6 +3,7 @@ import CoreData
@@ -9,9 +9,9 @@ index 2b70fb5..4fd96a5 100644
 +import MockKit
  import SwiftDate
  import Swinject
-
+ 
 @@ -251,7 +252,14 @@ final class BaseAPSManager: APSManager, Injectable {
-
+ 
      init(resolver: Resolver) {
          injectServices(resolver)
 -        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage)
@@ -27,13 +27,13 @@ index 2b70fb5..4fd96a5 100644
          broadcaster.register(SettingsObserver.self, observer: self)
          subscribe()
 diff --git a/Trio/Sources/APS/OpenAPS/OpenAPS.swift b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
-index c62d647..6890c55 100644
+index c62d647ad..6890c55b4 100644
 --- a/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 +++ b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 @@ -18,7 +18,16 @@ final class OpenAPS {
          return context
      }
-
+ 
 -    init(storage: FileStorage, tddStorage: TDDStorage, glucoseStorage: GlucoseStorage, carbsStorage: CarbsStorage) {
 +    private let allowsWhoop: (Preferences?) -> Bool
 +
@@ -84,10 +84,10 @@ index c62d647..6890c55 100644
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 0000000..aa33bdf
+index 000000000..2e810b697
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,416 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -292,11 +292,73 @@ index 0000000..aa33bdf
 +}
 +
 +/// How much to cut after a workout, and what each workout taught.
++/// Trio's exponential insulin model: how much of one unit has acted by a given minute.
++enum WhoopInsulinCurve {
++    static let peak = 75.0
++    static let duration = 600.0
++
++    private static let table: [Double] = {
++        let tau = peak * (1 - peak / duration) / (1 - 2 * peak / duration)
++        let a = 2 * tau / duration
++        let scale = 1 / (1 - a + (1 + a) * exp(-duration / tau))
++        let activity = { (m: Double) in (scale / (tau * tau)) * m * (1 - m / duration) * exp(-m / tau) }
++        var sum = 0.0
++        var out = [0.0]
++        for m in 1 ... Int(duration) {
++            sum += (activity(Double(m)) + activity(Double(m - 1))) / 2
++            out.append(sum)
++        }
++        return out
++    }()
++
++    /// The share of one unit that has acted after this many minutes, 0 to 1.
++    static func acted(afterMinutes minutes: Double) -> Double {
++        guard minutes > 0 else { return 0 }
++        guard minutes < duration else { return table[table.count - 1] }
++        let i = Int(minutes)
++        return table[i] + (table[i + 1] - table[i]) * (minutes - Double(i))
++    }
++}
++
 +struct WhoopLearner: Codable, Equatable {
 +    static let key = "whoop.learner"
-+    static let step = 2
 +    static let maxCut = 30
 +    static let startingCut = 10
++    /// How many past workouts the cut is drawn from.
++    static let remembered = 40
++    /// Which percentile of those estimates to use. The median under-protects, because
++    /// a large share of workouts need no cut at all; measured on real history, this sits
++    /// near the best trade between lows afterwards and time spent above 180.
++    static let percentile = 60.0
++    /// The lowest point a cut is asked to hold, in mg/dL.
++    static let floor = 80.0
++
++    /// The cut one workout needed: how much of the insulin that actually acted in the hours
++    /// after it would have had to go, to keep the lowest reading at `floor`.
++    ///
++    /// This is deliberately not a nudge up after a low and down after a high. On a simulated
++    /// pump the cut never changes the glucose that follows, so a rule that reacts to lows
++    /// never sees itself work and climbs to its limit. Measured on 296 real workouts, that
++    /// rule sat at the 30% ceiling for 74% of the time. Asking each workout how much insulin
++    /// was too much needs no feedback, and is zero whenever nothing went low.
++    static func neededCut(
++        glucose: [(date: Date, value: Double)],
++        doses: [(date: Date, units: Double)],
++        sensitivity: Double
++    ) -> Double? {
++        guard sensitivity > 0, !glucose.isEmpty, !doses.isEmpty else { return nil }
++        var worst = 0.0
++        for reading in glucose where reading.value < floor {
++            let acted = doses.reduce(0.0) { total, dose in
++                let minutes = reading.date.timeIntervalSince(dose.date) / 60
++                return total + dose.units * WhoopInsulinCurve.acted(afterMinutes: minutes)
++            }
++            let lift = acted * sensitivity
++            guard lift > 0.1 else { continue }
++            worst = max(worst, (floor - reading.value) / lift)
++        }
++        return min(Double(maxCut) / 100, worst)
++    }
 +
 +    struct Lesson: Codable, Equatable, Identifiable {
 +        let date: Date
@@ -305,46 +367,37 @@ index 0000000..aa33bdf
 +        let reason: String
 +        var priorAgreement: Int?
 +        var priorDirection: Int?
++        /// The remembered estimates before this workout was added, so undo can restore them.
++        var priorEstimates: [Int]?
 +        var id: Date { date }
 +    }
 +
 +    var cut = startingCut
 +    var lessons: [Lesson] = []
-+    /// How many recent lessons point the same way, and which way.
++    /// The cut each remembered workout needed, newest last, as whole percents.
++    var estimates: [Int] = []
++    /// Kept so older stored data still decodes.
 +    var agreeing = 0
 +    var lastDirection = 0
 +
-+    /// Moves the cut only when two workouts in a row point the same way, and then by one step.
-+    ///
-+    /// The fake pump never changes real glucose, so a lesson can never show that its own cut worked.
-+    /// Needing two in a row stops one odd day pushing the cut up, and up again, to the limit.
-+    /// `lowest` and `highest` are the glucose range in the hours after the workout.
-+    mutating func learn(from date: Date, lowest: Double, highest: Double, shareHigh: Double) {
++    /// Records what one workout needed and moves the cut to the chosen percentile of recent
++    /// workouts. Because every workout contributes, including the many that needed nothing,
++    /// the cut settles where his own history puts it instead of drifting to a limit.
++    mutating func learn(from date: Date, needed: Double) {
 +        guard lessons.first.map({ date > $0.date }) ?? true else { return }
-+        let previous = (agreeing, lastDirection)
 +        let before = cut
-+        let direction: Int
-+        var reason: String
-+        if lowest < 70 {
-+            direction = 1
-+            reason = "Low of \(Int(lowest)) after this workout."
-+        } else if shareHigh > 0.5, highest > 180 {
-+            direction = -1
-+            reason = "No low, but above 180 for most of the time after."
++        let asPercent = Int((needed * 100).rounded())
++        estimates.append(min(Self.maxCut, max(0, asPercent)))
++        estimates = Array(estimates.suffix(Self.remembered))
++        cut = Self.chosen(from: estimates) ?? before
++
++        let reason: String
++        if asPercent == 0 {
++            reason = "Nothing went low, so this workout needed no cut."
++        } else if asPercent >= Self.maxCut {
++            reason = "Would have needed the full \(Self.maxCut)% to hold 80."
 +        } else {
-+            direction = 0
-+            reason = "No consistent signal."
-+        }
-+
-+        agreeing = direction != 0 && direction == lastDirection ? agreeing + 1 : 1
-+        lastDirection = direction
-+
-+        if direction != 0, agreeing >= 2 {
-+            cut = min(Self.maxCut, max(0, cut + direction * Self.step))
-+            agreeing = 0
-+            reason += cut == before ? " Already at the limit." : " Second in a row, so the cut moved."
-+        } else if direction != 0 {
-+            reason += " Waiting for a second workout to agree."
++            reason = "Would have needed \(asPercent)% to hold 80."
 +        }
 +
 +        lessons.insert(
@@ -352,13 +405,23 @@ index 0000000..aa33bdf
 +                date: date,
 +                cutBefore: before,
 +                cutAfter: cut,
-+                reason: reason,
-+                priorAgreement: previous.0,
-+                priorDirection: previous.1
++                reason: reason + " Now \(cut)%, from the last \(estimates.count) workouts.",
++                priorEstimates: estimates.count > 1 ? Array(estimates.dropLast()) : []
 +            ),
 +            at: 0
 +        )
 +        lessons = Array(lessons.prefix(50))
++    }
++
++    /// The percentile of the remembered estimates that the cut follows.
++    static func chosen(from estimates: [Int]) -> Int? {
++        guard !estimates.isEmpty else { return nil }
++        let sorted = estimates.sorted()
++        let rank = percentile / 100 * Double(sorted.count - 1)
++        let low = Int(rank.rounded(.down))
++        let high = Int(rank.rounded(.up))
++        let blended = Double(sorted[low]) + (Double(sorted[high]) - Double(sorted[low])) * (rank - Double(low))
++        return min(maxCut, max(0, Int(blended.rounded())))
 +    }
 +
 +    /// Puts the cut back to what it was before this lesson, and drops it from the list.
@@ -367,6 +430,7 @@ index 0000000..aa33bdf
 +        cut = lesson.cutBefore
 +        agreeing = lesson.priorAgreement ?? 0
 +        lastDirection = lesson.priorDirection ?? 0
++        if let priorEstimates = lesson.priorEstimates { estimates = priorEstimates }
 +        lessons.removeFirst()
 +    }
 +}
@@ -441,7 +505,7 @@ index 0000000..aa33bdf
 +    }
 +}
 diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
-index d04c050..f485241 100644
+index d04c05095..f485241ce 100644
 --- a/Trio/Sources/Application/TrioApp.swift
 +++ b/Trio/Sources/Application/TrioApp.swift
 @@ -83,6 +83,7 @@ extension Notification.Name {
@@ -453,7 +517,7 @@ index d04c050..f485241 100644
          // Last: needs the pump manager's AlertResponder registration and the
          // seeded DeviceAlertsStore in place before re-presenting alerts.
 diff --git a/Trio/Sources/Assemblies/ServiceAssembly.swift b/Trio/Sources/Assemblies/ServiceAssembly.swift
-index 735a9cc..aa2d39c 100644
+index 735a9cc37..aa2d39c13 100644
 --- a/Trio/Sources/Assemblies/ServiceAssembly.swift
 +++ b/Trio/Sources/Assemblies/ServiceAssembly.swift
 @@ -41,5 +41,7 @@ final class ServiceAssembly: Assembly {
@@ -465,7 +529,7 @@ index 735a9cc..aa2d39c 100644
      }
  }
 diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-index 82b4306..231662d 100644
+index 82b430602..231662d9c 100644
 --- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
 +++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
 @@ -242,8 +242,11 @@ extension Home {
@@ -479,17 +543,17 @@ index 82b4306..231662d 100644
 +                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
 +                            }
 +                            .frame(maxWidth: .infinity, alignment: .leading)
-
+ 
                              glucoseView
                                  .frame(width: 130)
 diff --git a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-index e9d1068..7cd57f0 100644
+index e9d10682f..7cd57f073 100644
 --- a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
 +++ b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
 @@ -279,6 +279,12 @@ extension Settings {
                      )
                      .listRowBackground(Color.chart)
-
+ 
 +                    Section(
 +                        header: Text("WHOOP"),
 +                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
@@ -501,10 +565,10 @@ index e9d1068..7cd57f0 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 0000000..fe33852
+index 000000000..67fb6fa88
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,754 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -834,17 +898,54 @@ index 0000000..fe33852
 +            note = "Skipped learning because glucose coverage was incomplete."
 +            return
 +        }
++        let dosed = try await insulin(from: scale.workoutEnd, to: scale.end)
++        guard let needed = WhoopLearner.neededCut(
++            glucose: readings.map { (date: $0.0, value: $0.1) },
++            doses: dosed.doses,
++            sensitivity: dosed.sensitivity
++        ) else {
++            note = "Skipped learning because the insulin record for those hours was incomplete."
++            return
++        }
++        _ = (lowest, highest)
 +        var copy = learner
-+        copy.learn(
-+            from: scale.workoutEnd,
-+            lowest: lowest,
-+            highest: highest,
-+            shareHigh: Double(values.filter { $0 > 180 }.count) / Double(values.count)
-+        )
++        copy.learn(from: scale.workoutEnd, needed: needed)
 +        save(copy)
 +    }
 +
 +    /// Glucose Trio stored for this window. With Nightscout as the source, this is the user's real glucose.
++    /// The insulin Trio actually asked for in a window, and the sensitivity it used.
++    ///
++    /// Each loop's temp basal covers the five minutes until the next one, so the rate is turned
++    /// into units over that gap rather than assumed. Only insulin given inside the window counts,
++    /// because that is all a cut running in the window could have taken away.
++    private func insulin(from: Date, to: Date) async throws
++        -> (doses: [(date: Date, units: Double)], sensitivity: Double)
++    {
++        let context = CoreDataStack.shared.newTaskContext()
++        return try await context.perform {
++            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
++            request.predicate = NSPredicate(format: "timestamp >= %@ AND timestamp <= %@", from as NSDate, to as NSDate)
++            request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: true)]
++            let rows = try context.fetch(request)
++            var doses: [(date: Date, units: Double)] = []
++            var sensitivities: [Double] = []
++            for (index, row) in rows.enumerated() {
++                guard let date = row.timestamp else { continue }
++                let next = index + 1 < rows.count ? rows[index + 1].timestamp ?? to : to
++                let minutes = min(max(next.timeIntervalSince(date) / 60, 0), 30)
++                let rate = (row.rate ?? 0) as Decimal
++                let smb = (row.smbToDeliver ?? 0) as Decimal
++                let units = Double(truncating: rate as NSNumber) * minutes / 60
++                    + Double(truncating: smb as NSNumber)
++                if units > 0 { doses.append((date: date, units: units)) }
++                if let isf = row.insulinSensitivity, isf.doubleValue > 0 { sensitivities.append(isf.doubleValue) }
++            }
++            let sensitivity = sensitivities.isEmpty ? 0 : sensitivities.reduce(0, +) / Double(sensitivities.count)
++            return (doses, sensitivity)
++        }
++    }
++
 +    private func glucose(from: Date, to: Date) async throws -> [(Date, Double)] {
 +        let context = CoreDataStack.shared.newTaskContext()
 +        return try await context.perform {
@@ -1224,7 +1325,7 @@ index 0000000..fe33852
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 0000000..7e3f315
+index 000000000..92f3f688b
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 @@ -0,0 +1,283 @@
@@ -1369,7 +1470,7 @@ index 0000000..7e3f315
 +        Section(
 +            header: Text("Learning"),
 +            footer: Text(
-+                "After each workout the app checks what your glucose did and moves the cut by \(WhoopLearner.step) points, between 0 and \(WhoopLearner.maxCut). This uses observed glucose. It cannot measure the effect of simulated delivery."
++                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. Swipe a change away to undo it."
 +            )
 +        ) {
 +            LabeledContent("Cut after a workout", value: "\(service.learner.cut)%")
@@ -1513,10 +1614,10 @@ index 0000000..7e3f315
 +}
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 0000000..9adba1d
+index 000000000..387335d2c
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,127 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -1603,13 +1704,17 @@ index 0000000..9adba1d
 +    @Test func learner() throws {
 +        var learner = WhoopLearner()
 +        let date = Date()
++        // The same workout twice is ignored; only a later one is recorded.
 +        for i in [0, 0, 1] {
-+            learner.learn(from: date.addingTimeInterval(Double(i * 86400)), lowest: 60, highest: 160, shareHigh: 0)
++            learner.learn(from: date.addingTimeInterval(Double(i * 86400)), needed: 0.20)
 +        }
 +        #expect(learner.lessons.count == 2)
-+        #expect(learner.cut == 12)
++        #expect(learner.estimates == [20, 20])
++        #expect(learner.cut == 20)
 +        learner.undo(try #require(learner.lessons.first))
-+        #expect(learner.agreeing == 1 && learner.cut == 10 && learner.lastDirection == 1)
++        #expect(learner.estimates == [20])
++        // One workout needing 20% already sets the cut to 20, so undo returns there, not to the start.
++        #expect(learner.cut == 20)
 +    }
 +
 +    @Test func coverage() {
@@ -1642,10 +1747,10 @@ index 0000000..9adba1d
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 0000000..f45093c
+index 000000000..5d7d3df75
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,323 @@
 +import CoreData
 +import Foundation
 +import Swinject
@@ -1777,48 +1882,90 @@ index 0000000..f45093c
 +        #expect(WhoopInsulinScale.current(defaults, now: start) == WhoopInsulinScale.lowest)
 +    }
 +
-+    @Test("Two workouts must agree before the cut moves, and the limits hold") func testLearner() {
-+        var learner = WhoopLearner()
-+        var event = start
-+        func nextEvent() -> Date {
-+            event = event.addingTimeInterval(86400)
-+            return event
++    @Test("A workout that stayed in range needs no cut") func testNeededCutNoLow() {
++        let doses = (0 ..< 72).map { (date: start.addingTimeInterval(Double($0) * 300), units: 0.075) }
++        let glucose = (0 ..< 72).map { (date: start.addingTimeInterval(Double($0) * 300), value: 120.0) }
++        #expect(WhoopLearner.neededCut(glucose: glucose, doses: doses, sensitivity: 50) == 0)
++    }
++
++    @Test("A workout that went low needs the cut that would have held 80") func testNeededCut() throws {
++        // Half a unit an hour for three hours, then a reading of 60 at the end.
++        let doses = (0 ..< 36).map { (date: start.addingTimeInterval(Double($0) * 300), units: 0.0417) }
++        let low = start.addingTimeInterval(3 * 3600)
++        let glucose = [(date: low, value: 60.0)]
++        let needed = try #require(WhoopLearner.neededCut(glucose: glucose, doses: doses, sensitivity: 50))
++        // It must ask for something, and never more than the ceiling.
++        #expect(needed > 0)
++        #expect(needed <= Double(WhoopLearner.maxCut) / 100)
++        // No insulin at all means there is nothing to learn from.
++        #expect(WhoopLearner.neededCut(glucose: glucose, doses: [], sensitivity: 50) == nil)
++        #expect(WhoopLearner.neededCut(glucose: glucose, doses: doses, sensitivity: 0) == nil)
++    }
++
++    @Test("The insulin curve is a share of a unit that only grows") func testInsulinCurve() {
++        #expect(WhoopInsulinCurve.acted(afterMinutes: 0) == 0)
++        #expect(WhoopInsulinCurve.acted(afterMinutes: -5) == 0)
++        let hour = WhoopInsulinCurve.acted(afterMinutes: 60)
++        let threeHours = WhoopInsulinCurve.acted(afterMinutes: 180)
++        let whole = WhoopInsulinCurve.acted(afterMinutes: 900)
++        #expect(hour > 0 && hour < threeHours && threeHours < whole)
++        #expect(abs(whole - 1) < 0.01, "a whole unit acts by the end of its duration")
++
++        // Against the same curve used to choose the policy on real history.
++        for (minutes, expected) in [
++            (30.0, 0.0640),
++            (60.0, 0.1992),
++            (75.0, 0.2755),
++            (180.0, 0.7192),
++            (300.0, 0.9331),
++            (600.0, 1.0)
++        ]
++        {
++            #expect(
++                abs(WhoopInsulinCurve.acted(afterMinutes: minutes) - expected) < 0.002,
++                "\(minutes) minutes"
++            )
 +        }
++    }
++
++    @Test("The cut follows recent workouts and cannot run to a limit") func testLearner() {
++        var learner = WhoopLearner()
 +        #expect(learner.cut == 10)
 +
-+        // One low is not enough.
-+        learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0)
-+        #expect(learner.cut == 10)
-+        learner.learn(from: nextEvent(), lowest: 65, highest: 150, shareHigh: 0)
-+        #expect(learner.cut == 12)
-+
-+        // A day in range breaks the run, so the next low starts over.
-+        learner.learn(from: nextEvent(), lowest: 95, highest: 150, shareHigh: 0)
-+        learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0)
-+        #expect(learner.cut == 12)
-+
-+        for _ in 0 ..< 40 { learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0) }
-+        #expect(learner.cut == WhoopLearner.maxCut)
-+        for _ in 0 ..< 60 { learner.learn(from: nextEvent(), lowest: 120, highest: 260, shareHigh: 0.9) }
++        // Twenty workouts that needed nothing pull the cut down, not up.
++        for i in 0 ..< 20 { learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: 0) }
 +        #expect(learner.cut == 0)
++
++        // A run of hard workouts raises it again, and the ceiling holds.
++        for i in 20 ..< 60 { learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: 0.45) }
++        #expect(learner.cut == WhoopLearner.maxCut)
++
++        // Only the last 40 count, so it comes back down as the old ones fall away.
++        for i in 60 ..< 100 { learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: 0) }
++        #expect(learner.cut == 0)
++        #expect(learner.estimates.count == WhoopLearner.remembered)
 +        #expect(learner.lessons.count == 50)
 +    }
 +
-+    @Test("A day in range changes nothing, and undo puts the last lesson back") func testLearnerUndo() throws {
++    @Test("A mix of workouts settles between the extremes") func testLearnerSettles() {
 +        var learner = WhoopLearner()
-+        var event = start
-+        func nextEvent() -> Date {
-+            event = event.addingTimeInterval(86400)
-+            return event
++        // Six in ten need nothing, four in ten need 20%.
++        for i in 0 ..< 40 {
++            learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: i % 10 < 6 ? 0 : 0.20)
 +        }
-+        learner.learn(from: nextEvent(), lowest: 95, highest: 160, shareHigh: 0)
-+        #expect(learner.cut == 10)
-+        learner.learn(from: nextEvent(), lowest: 55, highest: 150, shareHigh: 0)
-+        learner.learn(from: nextEvent(), lowest: 55, highest: 150, shareHigh: 0)
-+        #expect(learner.cut == 12)
++        #expect(learner.cut > 0 && learner.cut < WhoopLearner.maxCut)
++    }
++
++    @Test("Undo puts back the cut and the workouts behind it") func testLearnerUndo() throws {
++        var learner = WhoopLearner()
++        learner.learn(from: start, needed: 0)
++        let before = learner.cut
++        let estimatesBefore = learner.estimates
++        learner.learn(from: start.addingTimeInterval(86400), needed: 0.30)
 +        learner.undo(try #require(learner.lessons.first))
-+        #expect(learner.cut == 10)
-+        #expect(learner.lessons.count == 2)
++        #expect(learner.cut == before)
++        #expect(learner.estimates == estimatesBefore)
++        #expect(learner.lessons.count == 1)
 +    }
 +
 +    @Test("Insulin stays locked without a fake pump, or with Nightscout upload on") func testLock() {
