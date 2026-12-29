@@ -1,0 +1,205 @@
+diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
+new file mode 100644
+--- /dev/null
++++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
+@@ -0,0 +1,162 @@
++import SwiftUI
++
++enum WhoopTesterAction: String {
++    case display
++    case stale
++    case warnUnlogged
++    case liftNoCut
++    case suggestLessInsulin
++}
++
++struct WhoopWorkoutSample {
++    let kind: String
++    let logged: Bool
++    let inProgress: Bool
++    let includesCardio: Bool
++}
++
++struct WhoopSample {
++    let name: String
++    let connected: Bool
++    let heartRate: Int?
++    let heartRateAgeSec: Int?
++    let recovery: Int
++    let hrv: Int
++    let restingHeartRate: Int
++    let sleepHours: Double
++    let workout: WhoopWorkoutSample?
++    let unloggedHighHeartRate: Bool
++}
++
++enum WhoopTester {
++    static let staleAfterSec = 120
++    static let highHeartRate = 120
++
++    static let samples: [WhoopSample] = [
++        WhoopSample(name: "Live", connected: true, heartRate: 78, heartRateAgeSec: 4, recovery: 61, hrv: 35, restingHeartRate: 76, sleepHours: 7.3, workout: nil, unloggedHighHeartRate: false),
++        WhoopSample(name: "Stale", connected: true, heartRate: 78, heartRateAgeSec: 180, recovery: 61, hrv: 35, restingHeartRate: 76, sleepHours: 7.3, workout: nil, unloggedHighHeartRate: false),
++        WhoopSample(name: "Off", connected: false, heartRate: nil, heartRateAgeSec: nil, recovery: 61, hrv: 35, restingHeartRate: 76, sleepHours: 7.3, workout: nil, unloggedHighHeartRate: false),
++        WhoopSample(name: "Unlogged", connected: true, heartRate: 142, heartRateAgeSec: 3, recovery: 54, hrv: 32, restingHeartRate: 75, sleepHours: 6.4, workout: nil, unloggedHighHeartRate: true),
++        WhoopSample(name: "Lift", connected: true, heartRate: 128, heartRateAgeSec: 2, recovery: 58, hrv: 34, restingHeartRate: 76, sleepHours: 7.1, workout: WhoopWorkoutSample(kind: "lift", logged: true, inProgress: true, includesCardio: false), unloggedHighHeartRate: false),
++        WhoopSample(name: "Cardio", connected: true, heartRate: 96, heartRateAgeSec: 5, recovery: 58, hrv: 34, restingHeartRate: 76, sleepHours: 7.1, workout: WhoopWorkoutSample(kind: "cardio", logged: true, inProgress: false, includesCardio: true), unloggedHighHeartRate: false),
++        WhoopSample(name: "Walk", connected: true, heartRate: 104, heartRateAgeSec: 4, recovery: 60, hrv: 35, restingHeartRate: 76, sleepHours: 7.0, workout: WhoopWorkoutSample(kind: "walk", logged: false, inProgress: true, includesCardio: false), unloggedHighHeartRate: false)
++    ]
++
++    static func action(for sample: WhoopSample) -> WhoopTesterAction {
++        if !sample.connected || sample.heartRate == nil {
++            return .stale
++        }
++        if sample.heartRateAgeSec == nil || sample.heartRateAgeSec! > staleAfterSec {
++            return .stale
++        }
++        if let workout = sample.workout, workout.kind == "walk" {
++            return .display
++        }
++        let logged = sample.workout?.logged == true
++        if sample.unloggedHighHeartRate || ((sample.heartRate ?? 0) >= highHeartRate && !logged) {
++            return .warnUnlogged
++        }
++        if let workout = sample.workout, workout.logged, workout.kind == "lift", workout.inProgress {
++            return .liftNoCut
++        }
++        if let workout = sample.workout, workout.logged, workout.includesCardio || !workout.inProgress {
++            return .suggestLessInsulin
++        }
++        return .display
++    }
++
++    static func message(for action: WhoopTesterAction) -> String {
++        switch action {
++        case .display:
++            return "WHOOP sample is showing. Insulin is unchanged."
++        case .stale:
++            return "WHOOP data is stale or missing. WHOOP insulin actions stay off. Glucose looping continues."
++        case .warnUnlogged:
++            return "Heart rate is high and no workout is logged. Confirm before any insulin change."
++        case .liftNoCut:
++            return "Logged lift in progress. Do not cut insulin just because heart rate rose."
++        case .suggestLessInsulin:
++            return "Logged workout ended or includes cardio. You can use Trio's existing Gym-style less-insulin tools. This tester will not apply them."
++        }
++    }
++}
++
++struct WhoopTesterView: View {
++    var initialName: String? = nil
++    @State private var index = 0
++    @State private var confirmed = false
++    private var sample: WhoopSample { WhoopTester.samples[index] }
++    private var action: WhoopTesterAction { WhoopTester.action(for: sample) }
++
++    var body: some View {
++        List {
++            Section {
++                Picker("Sample", selection: $index) {
++                    ForEach(WhoopTester.samples.indices, id: \.self) { i in
++                        Text(WhoopTester.samples[i].name).tag(i)
++                    }
++                }
++                .pickerStyle(.menu)
++                .onChange(of: index) { _, _ in confirmed = false }
++            } header: {
++                Text("Simulator only. Fictional WHOOP 5.0 data. No strap, pump, or sensor.")
++            }
++
++            Section("WHOOP sample") {
++                labeled("Heart rate", sample.heartRate.map { "\($0) bpm" } ?? "Missing")
++                labeled("Age", sample.heartRateAgeSec.map { "\($0) sec" } ?? "Missing")
++                labeled("Connected", sample.connected ? "Yes" : "No")
++                labeled("Recovery", "\(sample.recovery)%")
++                labeled("HRV", "\(sample.hrv) ms")
++                labeled("Resting heart rate", "\(sample.restingHeartRate) bpm")
++                labeled("Sleep", String(format: "%.1f h", sample.sleepHours))
++                labeled("Workout", workoutLabel)
++            }
++
++            Section("Tester action") {
++                Text(WhoopTester.message(for: action))
++                    .foregroundStyle(action == .stale || action == .warnUnlogged ? .orange : .primary)
++                if action == .warnUnlogged || action == .suggestLessInsulin {
++                    Button(confirmed ? "Confirmed, still no insulin change" : "Confirm I saw this") {
++                        confirmed = true
++                    }
++                }
++                Text("Recovery, HRV, and sleep are display only. This tester never changes insulin.")
++                    .font(.footnote)
++                    .foregroundStyle(.secondary)
++            }
++        }
++        .navigationTitle("WHOOP tester")
++        .onAppear {
++            if let initialName, let i = WhoopTester.samples.firstIndex(where: { $0.name == initialName }) {
++                index = i
++            }
++        }
++    }
++
++    private var workoutLabel: String {
++        guard let workout = sample.workout else { return "None logged" }
++        let state = workout.inProgress ? "in progress" : "ended"
++        let logged = workout.logged ? "logged" : "auto"
++        return "\(workout.kind), \(logged), \(state)"
++    }
++
++    private func labeled(_ title: String, _ value: String) -> some View {
++        HStack {
++            Text(title)
++            Spacer()
++            Text(value).foregroundStyle(.secondary)
++        }
++    }
++}
++
++enum WhoopTesterSelfCheck {
++    static func run() {
++        let expected: [WhoopTesterAction] = [
++            .display, .stale, .stale, .warnUnlogged, .liftNoCut, .suggestLessInsulin, .display
++        ]
++        for (sample, want) in zip(WhoopTester.samples, expected) {
++            assert(WhoopTester.action(for: sample) == want, sample.name)
++        }
++    }
++}
+diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+--- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
++++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+@@ -41,6 +41,7 @@
+         @State var isRefreshArmed = false
+         @State var isForcingLoop = false
+         @State var notificationsDisabled = false
++        @State var showWhoopTester = false
+         /// Date under the finger while the chart is scrubbed, else nil. Owned here because the
+         /// readout lives in the meal slot, outside the chart.
+         @State var chartSelection: Date? = nil
+@@ -215,6 +216,16 @@
+             .modifier(HomePullOffsetReader(onChange: handlePullChange))
+             .onPreferenceChange(HomePullOffsetKey.self) { handlePullChange($0) }
+             .overlay(alignment: .top) { pullToRefreshIndicator }
++            .overlay(alignment: .bottomLeading) {
++                Button("WHOOP") { showWhoopTester = true }
++                    .font(.caption.bold())
++                    .padding(.horizontal, 10)
++                    .padding(.vertical, 6)
++                    .background(.ultraThinMaterial, in: Capsule())
++                    .padding(.leading, 16)
++                    .padding(.bottom, 8)
++                    .accessibilityLabel(Text("Open WHOOP tester"))
++            }
+             // safe-area anchor: the tab bar can never cover the bottom controls
+             .safeAreaInset(edge: .bottom, spacing: 0) {
+                 bottomControls()
+@@ -293,6 +304,9 @@
+             .sheet(isPresented: $state.isLegendPresented) {
+                 ChartLegendView(state: state)
+             }
++            .sheet(isPresented: $showWhoopTester) {
++                NavigationStack { WhoopTesterView() }
++            }
+             .sheet(isPresented: $showSnoozeSheet) {
+                 SnoozeAlertsSheetView(resolver: resolver, isPresented: $showSnoozeSheet)
+             }
