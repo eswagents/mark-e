@@ -12,6 +12,7 @@ enum Icon_: String, CaseIterable, Identifiable {
     case wilford = "diabeetus"
     case catWithPod
     case catWithPodWhite = "catWithPodWhiteBG"
+    case westGlass
     var id: String { rawValue }
 
     var image: Image { Image("app_icon_images/\(rawValue)") }
@@ -28,6 +29,7 @@ enum Icon_: String, CaseIterable, Identifiable {
         case .catWithPod,
              .catWithPodWhite: .catWithPod
         case .wilford: .diabeetus
+        case .westGlass: .west
         }
     }
 
@@ -39,7 +41,8 @@ enum Icon_: String, CaseIterable, Identifiable {
         case .trioBlack: .dark
         case .catWithPod,
              .trioColorBG: .color
-        case .liqglass: .liquidGlass
+        case .liqglass,
+             .westGlass: .liquidGlass
         case .trioWhiteShadow: .shadow
         case .trioCircledNoBackground: .circle
         case .trio3D: .threeD
@@ -60,6 +63,7 @@ enum IconDesign: CaseIterable, Identifiable {
     case trio
     case catWithPod
     case diabeetus
+    case west
 
     var id: Self { self }
 
@@ -68,6 +72,7 @@ enum IconDesign: CaseIterable, Identifiable {
         case .trio: String(localized: "Trio", comment: "App icon design")
         case .catWithPod: String(localized: "Cat with Pod", comment: "App icon design")
         case .diabeetus: String(localized: "Diabeetus", comment: "App icon design")
+        case .west: String(localized: "West", comment: "App icon design")
         }
     }
 

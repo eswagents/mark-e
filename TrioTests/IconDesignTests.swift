@@ -12,5 +12,7 @@ import Testing
         #expect(IconDesign.catWithPod.icon(preferring: .color) == .catWithPod)
         #expect(IconDesign.catWithPod.icon(preferring: .dark) == .catWithPodWhite)
         #expect(IconDesign.diabeetus.icon(preferring: .liquidGlass) == .wilford)
+        #expect(IconDesign.west.icon(preferring: .liquidGlass) == .westGlass)
+        #expect(IconDesign.west.icon(preferring: .dark) == .westGlass)
     }
 }
