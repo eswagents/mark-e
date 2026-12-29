@@ -25,7 +25,7 @@ jobs:
           official=$(git rev-parse refs/remotes/official/dev)
           echo "Fork $GITHUB_SHA / official $official"
           {
-            echo "## trioagent compatibility"
+            echo "## trioagents compatibility"
             echo "Fork dev: $GITHUB_SHA"
             echo
             echo "Official dev: $official"
@@ -39,56 +39,46 @@ jobs:
           fi
           head -1 "$RUNNER_TEMP/merge-result" > "$RUNNER_TEMP/candidate-tree"
 
-      - name: Test browser patches without building or signing
+      - name: Verify isolated trioagents identity and browser patches without building or signing
         shell: bash
         working-directory: check
         run: |
           set -euo pipefail
-          # Test the proposed name even before a production patch is added.
-          cat > "$RUNNER_TEMP/name.patch" <<'PATCH'
-          --- a/Config.xcconfig
-          +++ b/Config.xcconfig
-          @@ -1,4 +1,4 @@
-           // Some of the items can be modified to match the user's preference
-          -APP_DISPLAY_NAME = Trio
-          +APP_DISPLAY_NAME = trioagent
-           APP_ICON = trioBlack
-           APP_URL_SCHEME = Trio
-          PATCH
           verify() {
             local label="$1" tree="$2"
             echo "Checking $label ($tree)"
             export GIT_INDEX_FILE="$RUNNER_TEMP/$label.index"
             git read-tree "$tree"
-            # Use disposable copies of the exact patch inputs. Do not run any app code.
             local dir="$RUNNER_TEMP/$label"
             mkdir "$dir"
             git archive "$tree" patches | tar -x -C "$dir"
             if [[ ! -d "$dir/patches" || -L "$dir/patches" ]]; then exit 1; fi
             local input
-            for input in "$dir"/patches/*; do
-              if [[ ! -f "$input" || -L "$input" ]]; then
-                echo "::error::Review the contents of patches/."
-                exit 1
+            local patch_files=()
+            for input in "$dir"/patches/*.patch; do
+              if [[ -e "$input" ]]; then
+                if [[ ! -f "$input" || -L "$input" ]]; then
+                  echo "::error::Review the contents of patches/."
+                  exit 1
+                fi
+                patch_files+=("$input")
               fi
             done
-            if [[ ! -e "$dir/patches/0001-trioagent-name.patch" ]]; then
-              cp "$RUNNER_TEMP/name.patch" "$dir/patches/0001-trioagent-name.patch"
-              echo "$label uses the name test fixture." >> "$GITHUB_STEP_SUMMARY"
+            if (( ${#patch_files[@]} > 0 )); then
+              git apply --cached --allow-empty --whitespace=fix "${patch_files[@]}"
             fi
-            git apply --cached --allow-empty --whitespace=fix "$dir"/patches/*
-            git show :Config.xcconfig | grep -E '^APP_DISPLAY_NAME[[:space:]]*=' > "$dir/display"
-            [[ "$(cat "$dir/display")" == "APP_DISPLAY_NAME = trioagent" ]] || {
-              echo "::error::Unexpected app name after applying patches."
-              exit 1
-            }
-            git show :Trio/Resources/Info.plist | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("CFBundleDisplayName") != "$(APP_DISPLAY_NAME)")'
+            git show :Config.xcconfig > "$dir/config"
+            grep -qxF 'APP_DISPLAY_NAME = trioagents' "$dir/config"
+            grep -qxF 'APP_URL_SCHEME = TrioAgents' "$dir/config"
+            grep -qxF 'BUNDLE_IDENTIFIER = trioagents.$(DEVELOPMENT_TEAM).trio' "$dir/config"
+            grep -qxF 'TRIO_APP_GROUP_ID = group.trioagents.$(DEVELOPMENT_TEAM).trio.trio-app-group' "$dir/config"
+            git show :Trio/Resources/Info.plist | python3 -c 'import plistlib,sys; p=plistlib.loads(sys.stdin.buffer.read()); sys.exit(p.get("CFBundleDisplayName") != "$(APP_DISPLAY_NAME)")'
             git show :.github/workflows/build_trio.yml > "$dir/build"
             grep -F 'git apply ./patches/* --allow-empty' "$dir/build"
             grep -F 'bundle exec fastlane build_trio' "$dir/build"
             grep -F 'bundle exec fastlane release' "$dir/build"
             git show :fastlane/Fastfile | grep -F 'upload_to_testflight('
-            echo "- $label passed the patch, display name and browser workflow checks." >> "$GITHUB_STEP_SUMMARY"
+            echo "- $label passed isolated trioagents identity, patch and browser workflow checks." >> "$GITHUB_STEP_SUMMARY"
           }
           verify fork "$GITHUB_SHA"
           verify candidate "$(cat "$RUNNER_TEMP/candidate-tree")"
