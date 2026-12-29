@@ -84,10 +84,10 @@ index c62d647ad..6890c55b4 100644
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..2e810b697
+index 000000000..f42a9d630
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,432 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -367,6 +367,7 @@ index 000000000..2e810b697
 +        let reason: String
 +        var priorAgreement: Int?
 +        var priorDirection: Int?
++        // Older stored lessons have neither of the fields above nor the one below.
 +        /// The remembered estimates before this workout was added, so undo can restore them.
 +        var priorEstimates: [Int]?
 +        var id: Date { date }
@@ -423,6 +424,21 @@ index 000000000..2e810b697
 +        let blended = Double(sorted[low]) + (Double(sorted[high]) - Double(sorted[low])) * (rank - Double(low))
 +        return min(maxCut, max(0, Int(blended.rounded())))
 +    }
++
++    /// Tolerant of data written by an older version, so an app update never silently
++    /// throws away what the cut has learned and drops back to the starting value.
++    init(from decoder: Decoder) throws {
++        let c = try decoder.container(keyedBy: CodingKeys.self)
++        cut = try c.decodeIfPresent(Int.self, forKey: .cut) ?? Self.startingCut
++        lessons = try c.decodeIfPresent([Lesson].self, forKey: .lessons) ?? []
++        estimates = try c.decodeIfPresent([Int].self, forKey: .estimates) ?? []
++        agreeing = try c.decodeIfPresent(Int.self, forKey: .agreeing) ?? 0
++        lastDirection = try c.decodeIfPresent(Int.self, forKey: .lastDirection) ?? 0
++        // An older version stored only a cut. Keep it until new workouts outvote it.
++        if estimates.isEmpty, cut != Self.startingCut { estimates = [cut] }
++    }
++
++    init() {}
 +
 +    /// Puts the cut back to what it was before this lesson, and drops it from the list.
 +    mutating func undo(_ lesson: Lesson) {
@@ -1747,10 +1763,10 @@ index 000000000..387335d2c
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 000000000..5d7d3df75
+index 000000000..149b9ce52
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,345 @@
 +import CoreData
 +import Foundation
 +import Swinject
@@ -1954,6 +1970,28 @@ index 000000000..5d7d3df75
 +            learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: i % 10 < 6 ? 0 : 0.20)
 +        }
 +        #expect(learner.cut > 0 && learner.cut < WhoopLearner.maxCut)
++    }
++
++    @Test("An app update keeps what the cut has learned") func testLearnerUpgrade() throws {
++        // What the previous version stored: a cut and lessons, with no estimates.
++        let old = """
++        {"cut":18,"agreeing":1,"lastDirection":1,"lessons":[
++          {"date":0,"cutBefore":16,"cutAfter":18,"reason":"Low of 64 after this workout."}]}
++        """
++        let restored = try JSONDecoder().decode(WhoopLearner.self, from: Data(old.utf8))
++        #expect(restored.cut == 18, "the learned cut survives the update")
++        #expect(restored.estimates == [18], "and carries into the new way of counting")
++        #expect(restored.lessons.count == 1)
++
++        // Nothing stored at all still starts where it should.
++        let empty = try JSONDecoder().decode(WhoopLearner.self, from: Data("{}".utf8))
++        #expect(empty.cut == WhoopLearner.startingCut && empty.estimates.isEmpty)
++
++        // And a round trip of the current shape keeps everything.
++        var now = WhoopLearner()
++        now.learn(from: start, needed: 0.20)
++        let back = try JSONDecoder().decode(WhoopLearner.self, from: JSONEncoder().encode(now))
++        #expect(back == now)
 +    }
 +
 +    @Test("Undo puts back the cut and the workouts behind it") func testLearnerUndo() throws {
