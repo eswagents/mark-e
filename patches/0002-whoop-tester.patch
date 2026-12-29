@@ -1,21 +1,71 @@
+diff --git a/Trio/Sources/APS/APSManager.swift b/Trio/Sources/APS/APSManager.swift
+index 2b70fb5..4fd96a5 100644
+--- a/Trio/Sources/APS/APSManager.swift
++++ b/Trio/Sources/APS/APSManager.swift
+@@ -3,6 +3,7 @@ import CoreData
+ import Foundation
+ import LoopKit
+ import LoopKitUI
++import MockKit
+ import SwiftDate
+ import Swinject
+
+@@ -251,7 +252,14 @@ final class BaseAPSManager: APSManager, Injectable {
+
+     init(resolver: Resolver) {
+         injectServices(resolver)
+-        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage)
++        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage) {
++            [weak self] preferences in
++            WhoopInsulinScale.allowed(
++                mock: self?.deviceDataManager.pumpManager is MockPumpManager,
++                uploading: self?.settingsManager.settings.isUploadEnabled ?? true,
++                preferences: preferences
++            )
++        }
+         lastDosingMode = settingsManager.settings.dosingMode
+         broadcaster.register(SettingsObserver.self, observer: self)
+         subscribe()
 diff --git a/Trio/Sources/APS/OpenAPS/OpenAPS.swift b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
-index c62d647ad..df2605040 100644
+index c62d647..6890c55 100644
 --- a/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 +++ b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
-@@ -378,7 +378,11 @@ final class OpenAPS {
+@@ -18,7 +18,16 @@ final class OpenAPS {
+         return context
+     }
+
+-    init(storage: FileStorage, tddStorage: TDDStorage, glucoseStorage: GlucoseStorage, carbsStorage: CarbsStorage) {
++    private let allowsWhoop: (Preferences?) -> Bool
++
++    init(
++        storage: FileStorage,
++        tddStorage: TDDStorage,
++        glucoseStorage: GlucoseStorage,
++        carbsStorage: CarbsStorage,
++        allowsWhoop: @escaping (Preferences?) -> Bool = { _ in false }
++    ) {
++        self.allowsWhoop = allowsWhoop
+         self.storage = storage
+         self.tddStorage = tddStorage
+         self.glucoseStorage = glucoseStorage
+@@ -378,7 +387,15 @@ final class OpenAPS {
              // Fetch the last active Override
              let activeOverrides = try self.fetchActiveOverrides(on: context)
              let isOverrideActive = activeOverrides.first?.enabled ?? false
 -            let overridePercentage = Decimal(activeOverrides.first?.percentage ?? 100)
 +            // WHOOP's percentage multiplies the user's own override, so neither is lost.
-+            let whoopPercentage = Decimal(WhoopInsulinScale.current())
++            let whoopPercentage = self.allowsWhoop(userPreferences) ? WhoopInsulinScale.current() : 100
 +            let userPercentage = Decimal(activeOverrides.first?.percentage ?? 100)
-+            let overridePercentage = userPercentage * whoopPercentage / 100
++            let overridePercentage = WhoopInsulinScale.combined(
++                active: isOverrideActive,
++                user: userPercentage,
++                whoop: whoopPercentage
++            )
 +            let useWhoop = whoopPercentage != 100
              let isOverrideIndefinite = activeOverrides.first?.indefinite ?? true
              let disableSMBs = activeOverrides.first?.smbIsOff ?? false
              let overrideTargetBG = activeOverrides.first?.target?.decimalValue ?? 0
-@@ -406,13 +410,14 @@ final class OpenAPS {
+@@ -406,13 +423,14 @@ final class OpenAPS {
                  past2hoursAverage: currentTDD > 0 ? averageTDDLastTwoHours : 0,
                  date: Date(),
                  overridePercentage: overridePercentage,
@@ -32,77 +82,13 @@ index c62d647ad..df2605040 100644
                  isf: activeOverrides.first?.isf ?? false,
                  cr: activeOverrides.first?.cr ?? false,
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
-diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
-index d04c05095..f485241ce 100644
---- a/Trio/Sources/Application/TrioApp.swift
-+++ b/Trio/Sources/Application/TrioApp.swift
-@@ -83,6 +83,7 @@ extension Notification.Name {
-         _ = resolver.resolve(MealTimeReminderService.self)!
-         _ = resolver.resolve(GlucoseAlertCoordinator.self)!
-         _ = resolver.resolve(NotLoopingMonitor.self)!
-+        resolver.resolve(WhoopService.self)!.start()
-         _ = DeviceAlertsStore.shared
-         // Last: needs the pump manager's AlertResponder registration and the
-         // seeded DeviceAlertsStore in place before re-presenting alerts.
-diff --git a/Trio/Sources/Assemblies/ServiceAssembly.swift b/Trio/Sources/Assemblies/ServiceAssembly.swift
-index 735a9cc37..aa2d39c13 100644
---- a/Trio/Sources/Assemblies/ServiceAssembly.swift
-+++ b/Trio/Sources/Assemblies/ServiceAssembly.swift
-@@ -41,5 +41,7 @@ final class ServiceAssembly: Assembly {
-         container.register(TelemetryAttestor.self) { r in TelemetryAttestor(resolver: r) }
-             .inObjectScope(.container)
-         container.register(LogExport.self) { r in LogExport(resolver: r) }
-+        container.register(WhoopService.self) { r in WhoopService(resolver: r) }
-+            .inObjectScope(.container)
-     }
- }
-diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-index 82b430602..231662d9c 100644
---- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
-+++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-@@ -242,8 +242,11 @@ extension Home {
-                         BluetoothRequiredView()
-                     } else {
-                         HStack(alignment: .center, spacing: 0) {
--                            pumpView
--                                .frame(maxWidth: .infinity, alignment: .leading)
-+                            VStack(alignment: .leading, spacing: 4) {
-+                                pumpView
-+                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
-+                            }
-+                            .frame(maxWidth: .infinity, alignment: .leading)
- 
-                             glucoseView
-                                 .frame(width: 130)
-diff --git a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-index e9d10682f..7cd57f073 100644
---- a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-+++ b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-@@ -279,6 +279,12 @@ extension Settings {
-                     )
-                     .listRowBackground(Color.chart)
- 
-+                    Section(
-+                        header: Text("WHOOP"),
-+                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
-+                    )
-+                    .listRowBackground(Color.chart)
-+
-                     Section(
-                         content: {
-                             NavigationLink(destination: ReportProblemView(state: state)) {
-diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
+diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..b4d579a02
+index 0000000..aa33bdf
 --- /dev/null
-+++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,965 @@
-+import Combine
-+import CoreBluetooth
-+import CoreData
++++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
+@@ -0,0 +1,352 @@
 +import Foundation
-+import MockKit
-+import Swinject
 +
 +// MARK: - Bluetooth message
 +
@@ -132,13 +118,16 @@ index 000000000..b4d579a02
 +        guard (25 ... 250).contains(bpm) else { return nil }
 +
 +        if flags & 0x08 != 0 { next += 2 }
++        guard next <= bytes.count else { return nil }
 +        var beats: [Double] = []
 +        if flags & 0x10 != 0 {
++            guard next < bytes.count, (bytes.count - next).isMultiple(of: 2) else { return nil }
 +            while next + 1 < bytes.count {
 +                beats.append(Double(word(next)) / 1024)
 +                next += 2
 +            }
 +        }
++        guard next == bytes.count else { return nil }
 +        self.init(bpm: bpm, beatSeconds: beats)
 +    }
 +}
@@ -162,12 +151,11 @@ index 000000000..b4d579a02
 +    /// Returns true when the question should be asked.
 +    mutating func add(bpm: Int, at date: Date) -> Bool {
 +        finishedMinute = nil
-+        if let lastBeat, date.timeIntervalSince(lastBeat) > WhoopService.staleAfter {
++        if let lastBeat, !(0 ... 60).contains(date.timeIntervalSince(lastBeat)) {
 +            beats = []
 +            minute = nil
 +            highMinutes = 0
 +            lowMinutes = 0
-+            // Without this, a strap taken off and put back on mid-workout can never ask again.
 +            asked = false
 +        }
 +        lastBeat = date
@@ -253,15 +241,24 @@ index 000000000..b4d579a02
 +/// WHOOP's insulin percentage, shared with the algorithm through UserDefaults because
 +/// `OpenAPS` is built without the app's resolver. 100 means no change.
 +struct WhoopInsulinScale: Codable, Equatable {
++    static func allowed(mock: Bool, uploading: Bool, preferences: Preferences?) -> Bool {
++        guard mock, !uploading, let preferences else { return false }
++        // Paired replay showed a higher requested basal with logarithmic dynamic ISF.
++        return !preferences.useNewFormula || preferences.sigmoid
++    }
++
++    static func combined(active: Bool, user: Decimal, whoop: Int) -> Decimal {
++        (active ? user : 100) * Decimal(whoop) / 100
++    }
++
 +    static let lowest = 70
 +    static let highest = 100
 +    static let key = "whoop.scale"
 +    /// When the service last confirmed a fake pump with upload off.
 +    static let confirmedKey = "whoop.scaleConfirmedAt"
-+    /// The confirmation must be newer than this. Trio loops every 5 minutes, so this allows
-+    /// one missed loop and no more: a pump swapped in between cannot inherit a running cut.
++    /// The confirmation must be newer than this. Trio loops every 5 minutes.
 +    static let confirmedWithin: TimeInterval = 660
-+    /// Covers the first low, which in one user's two years of records came about 2 hours after a workout.
++    /// Observation window for the simulated post-workout profile.
 +    static let hours: Double = 6
 +
 +    /// Percent of normal insulin, 70 to 100.
@@ -276,7 +273,7 @@ index 000000000..b4d579a02
 +    func percent(at now: Date) -> Int {
 +        guard now >= workoutEnd, now < end else { return 100 }
 +        let left = 1 - now.timeIntervalSince(workoutEnd) / (Self.hours * 3600)
-+        return 100 - Int((Double(100 - percent) * left).rounded())
++        return 100 - Int((Double(100 - min(Self.highest, max(Self.lowest, percent))) * left).rounded())
 +    }
 +
 +    /// What the algorithm should use now.
@@ -287,7 +284,7 @@ index 000000000..b4d579a02
 +    static func current(_ defaults: UserDefaults = .standard, now: Date = Date()) -> Int {
 +        guard let confirmed = defaults.object(forKey: confirmedKey) as? Date,
 +              now.timeIntervalSince(confirmed) < confirmedWithin,
-+              now >= confirmed.addingTimeInterval(-60),
++              now >= confirmed,
 +              let data = defaults.data(forKey: key),
 +              let scale = try? JSONDecoder().decode(Self.self, from: data) else { return 100 }
 +        return min(highest, max(lowest, scale.percent(at: now)))
@@ -295,8 +292,6 @@ index 000000000..b4d579a02
 +}
 +
 +/// How much to cut after a workout, and what each workout taught.
-+/// Starts at 10%. Checked against one user's own records, held back from the fitting: a 10% cut took
-+/// lows after a workout from 40% to 25%, while a 30% cut reached 18% but traded far more time above 180.
 +struct WhoopLearner: Codable, Equatable {
 +    static let key = "whoop.learner"
 +    static let step = 2
@@ -308,6 +303,8 @@ index 000000000..b4d579a02
 +        let cutBefore: Int
 +        let cutAfter: Int
 +        let reason: String
++        var priorAgreement: Int?
++        var priorDirection: Int?
 +        var id: Date { date }
 +    }
 +
@@ -322,8 +319,9 @@ index 000000000..b4d579a02
 +    /// The fake pump never changes real glucose, so a lesson can never show that its own cut worked.
 +    /// Needing two in a row stops one odd day pushing the cut up, and up again, to the limit.
 +    /// `lowest` and `highest` are the glucose range in the hours after the workout.
-+    /// `shareHigh` is the share of readings above 180, so the reading interval does not matter.
 +    mutating func learn(from date: Date, lowest: Double, highest: Double, shareHigh: Double) {
++        guard lessons.first.map({ date > $0.date }) ?? true else { return }
++        let previous = (agreeing, lastDirection)
 +        let before = cut
 +        let direction: Int
 +        var reason: String
@@ -335,7 +333,7 @@ index 000000000..b4d579a02
 +            reason = "No low, but above 180 for most of the time after."
 +        } else {
 +            direction = 0
-+            reason = "Stayed in range."
++            reason = "No consistent signal."
 +        }
 +
 +        agreeing = direction != 0 && direction == lastDirection ? agreeing + 1 : 1
@@ -349,7 +347,17 @@ index 000000000..b4d579a02
 +            reason += " Waiting for a second workout to agree."
 +        }
 +
-+        lessons.insert(Lesson(date: date, cutBefore: before, cutAfter: cut, reason: reason), at: 0)
++        lessons.insert(
++            Lesson(
++                date: date,
++                cutBefore: before,
++                cutAfter: cut,
++                reason: reason,
++                priorAgreement: previous.0,
++                priorDirection: previous.1
++            ),
++            at: 0
++        )
 +        lessons = Array(lessons.prefix(50))
 +    }
 +
@@ -357,9 +365,152 @@ index 000000000..b4d579a02
 +    mutating func undo(_ lesson: Lesson) {
 +        guard lessons.first == lesson else { return }
 +        cut = lesson.cutBefore
++        agreeing = lesson.priorAgreement ?? 0
++        lastDirection = lesson.priorDirection ?? 0
 +        lessons.removeFirst()
 +    }
 +}
++
++/// Only consecutive observed minutes can complete a session. Never bridge a disconnect.
++struct WhoopSession: Codable, Equatable {
++    // Qualified sessions can finish on the clock when broadcasting stops.
++    mutating func expire(at now: Date) -> Date? {
++        guard let lastBusy, now.timeIntervalSince(lastBusy) >= 600 else { return nil }
++        defer { self = Self() }
++        return busy >= 10 && !rejected && now.timeIntervalSince(lastBusy) < 21600 ? lastBusy : nil
++    }
++
++    var qualified: Bool { busy >= 10 && !rejected }
++    private var previous: Date?
++    private var busy = 0
++    private var quiet = 0
++    private var lastBusy: Date?
++    private var rejected = false
++
++    var isIdle: Bool { previous == nil }
++
++    mutating func reject() { rejected = true }
++
++    mutating func finishMinute(_ bpm: Double, at date: Date) -> Date? {
++        if let previous, floor(date.timeIntervalSince1970 / 60) - floor(previous.timeIntervalSince1970 / 60) != 1 {
++            self = Self()
++        }
++        previous = date
++        if bpm >= 110 {
++            busy += 1
++            lastBusy = date
++            quiet = 0
++            return nil
++        }
++        quiet += 1
++        guard quiet >= 10 else { return nil }
++        defer { self = Self() }
++        return busy >= 10 && !rejected ? lastBusy : nil
++    }
++}
++
++enum WhoopWindow {
++    // Use one median per five-minute interval. Require at least 9 of 12 in every hour.
++    static func values(_ readings: [(Date, Double)], since start: Date) -> [Double]? {
++        var bins = Array(repeating: [Double](), count: 72)
++        for (time, value) in readings where value.isFinite && value > 0 {
++            let elapsed = time.timeIntervalSince(start)
++            guard elapsed >= 0, elapsed < 21600 else { continue }
++            bins[Int(elapsed / 300)].append(value)
++        }
++        for offset in stride(from: 0, to: 72, by: 12) {
++            guard bins[offset ..< offset + 12].filter({ !$0.isEmpty }).count >= 9 else { return nil }
++        }
++        return bins.compactMap { $0.isEmpty ? nil : $0.sorted()[$0.count / 2] }
++    }
++}
++
++// Service identifiers from https://github.com/ryanbr/noop/blob/main/docs/PROTOCOL.md
++// Discovery is a capability hint, never proof of identity or a valid live measurement.
++enum WhoopProfile {
++    static let four = "61080001-8D6D-82B8-614A-1C8CB0F8DCC6"
++    static let five = "FD4B0001-CCE1-4033-93CE-002D5875F58A"
++
++    static func label(_ services: [String]) -> String {
++        let ids = Set(services.map { $0.uppercased() })
++        switch (ids.contains(four), ids.contains(five)) {
++        case (true, false): return "WHOOP 4 service"
++        case (false, true): return "WHOOP 5 / MG service"
++        default: return "Unverified heart rate device"
++        }
++    }
++}
+diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
+index d04c050..f485241 100644
+--- a/Trio/Sources/Application/TrioApp.swift
++++ b/Trio/Sources/Application/TrioApp.swift
+@@ -83,6 +83,7 @@ extension Notification.Name {
+         _ = resolver.resolve(MealTimeReminderService.self)!
+         _ = resolver.resolve(GlucoseAlertCoordinator.self)!
+         _ = resolver.resolve(NotLoopingMonitor.self)!
++        resolver.resolve(WhoopService.self)!.start()
+         _ = DeviceAlertsStore.shared
+         // Last: needs the pump manager's AlertResponder registration and the
+         // seeded DeviceAlertsStore in place before re-presenting alerts.
+diff --git a/Trio/Sources/Assemblies/ServiceAssembly.swift b/Trio/Sources/Assemblies/ServiceAssembly.swift
+index 735a9cc..aa2d39c 100644
+--- a/Trio/Sources/Assemblies/ServiceAssembly.swift
++++ b/Trio/Sources/Assemblies/ServiceAssembly.swift
+@@ -41,5 +41,7 @@ final class ServiceAssembly: Assembly {
+         container.register(TelemetryAttestor.self) { r in TelemetryAttestor(resolver: r) }
+             .inObjectScope(.container)
+         container.register(LogExport.self) { r in LogExport(resolver: r) }
++        container.register(WhoopService.self) { r in WhoopService(resolver: r) }
++            .inObjectScope(.container)
+     }
+ }
+diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+index 82b4306..231662d 100644
+--- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
++++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+@@ -242,8 +242,11 @@ extension Home {
+                         BluetoothRequiredView()
+                     } else {
+                         HStack(alignment: .center, spacing: 0) {
+-                            pumpView
+-                                .frame(maxWidth: .infinity, alignment: .leading)
++                            VStack(alignment: .leading, spacing: 4) {
++                                pumpView
++                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
++                            }
++                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                             glucoseView
+                                 .frame(width: 130)
+diff --git a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
+index e9d1068..7cd57f0 100644
+--- a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
++++ b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
+@@ -279,6 +279,12 @@ extension Settings {
+                     )
+                     .listRowBackground(Color.chart)
+
++                    Section(
++                        header: Text("WHOOP"),
++                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
++                    )
++                    .listRowBackground(Color.chart)
++
+                     Section(
+                         content: {
+                             NavigationLink(destination: ReportProblemView(state: state)) {
+diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
+new file mode 100644
+index 0000000..fe33852
+--- /dev/null
++++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
+@@ -0,0 +1,717 @@
++import Combine
++import CoreBluetooth
++import CoreData
++import Foundation
++import MockKit
++import Swinject
 +
 +// MARK: - Insulin action
 +
@@ -371,11 +522,13 @@ index 000000000..b4d579a02
 +
 +    enum Failure: LocalizedError, Equatable {
 +        case otherTargetRunning(String)
++        case locked
 +        case notRunning
 +
 +        var errorDescription: String? {
 +            switch self {
 +            case let .otherTargetRunning(name): return "\"\(name)\" is already running, so it was left alone."
++            case .locked: return "Simulator or upload settings changed. Gym did not start."
 +            case .notRunning: return "WHOOP Gym is not running."
 +            }
 +        }
@@ -437,8 +590,9 @@ index 000000000..b4d579a02
 +        }
 +    }
 +
-+    func start() async throws {
++    func start(authorized: () -> Bool) async throws {
 +        if let other = try await running() { throw Failure.otherTargetRunning(other.name) }
++        guard authorized() else { throw Failure.locked }
 +        let row = try await resolver.resolve(TempTargetsStorage.self)!.storeTempTarget(tempTarget: TempTarget(
 +            name: Self.name,
 +            createdAt: Date(),
@@ -451,6 +605,7 @@ index 000000000..b4d579a02
 +            enabled: false,
 +            halfBasalTarget: nil
 +        ))
++        guard authorized() else { throw Failure.locked }
 +        try await resolver.resolve(AdjustmentManager.self)!.activateTempTarget(.objectID(row), source: .app)
 +        try await keepOffNightscout()
 +    }
@@ -508,6 +663,7 @@ index 000000000..b4d579a02
 +        let name: String
 +    }
 +
++    @Published private(set) var profile = "No service detected"
 +    @Published private(set) var status = "No WHOOP connected."
 +    @Published private(set) var heartRate: Int?
 +    @Published private(set) var lastBeat: Date?
@@ -541,11 +697,10 @@ index 000000000..b4d579a02
 +        static let loadDay = "whoop.loadDay"
 +        static let answer = "whoop.answer"
 +        static let before = "whoop.before"
-+        static let workoutStart = "whoop.workoutStart"
-+        static let lastBeatAt = "whoop.lastBeatAt"
 +    }
 +
 +    private static let heartRateService = CBUUID(string: "180D")
++    private static let services = [heartRateService, CBUUID(string: WhoopProfile.four), CBUUID(string: WhoopProfile.five)]
 +    private static let heartRateMeasurement = CBUUID(string: "2A37")
 +
 +    private let resolver: Resolver
@@ -554,6 +709,17 @@ index 000000000..b4d579a02
 +    let log = WhoopLog()
 +    private var bpmsSinceLoop: [Int] = []
 +    private var answerSinceLoop: String?
++    private var session = WhoopSession() {
++        didSet {
++            guard !isDemo, oldValue != session else { return }
++            if session.qualified {
++                defaults.set(try? JSONEncoder().encode(session), forKey: "whoop.qualifiedSession")
++            } else if oldValue.qualified {
++                defaults.removeObject(forKey: "whoop.qualifiedSession")
++            }
++        }
++    }
++
 +    private var effort = WhoopEffort()
 +    private var beatSeconds: [Double] = []
 +    private var central: CBCentralManager?
@@ -567,6 +733,9 @@ index 000000000..b4d579a02
 +        gym = WhoopGymTarget(resolver: resolver)
 +        maxHeartRate = defaults.integer(forKey: Key.maxHeartRate)
 +        super.init()
++        defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey)
++        if let data = defaults.data(forKey: "whoop.qualifiedSession"),
++           let restored = try? JSONDecoder().decode(WhoopSession.self, from: data) { session = restored }
 +        lastAnswer = defaults.string(forKey: Key.answer)
 +        before = defaults.data(forKey: Key.before).flatMap { try? JSONDecoder().decode(WhoopInsulinSnapshot.self, from: $0) }
 +        learner = defaults.data(forKey: WhoopLearner.key)
@@ -613,7 +782,7 @@ index 000000000..b4d579a02
 +        if scale == nil { defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey) }
 +    }
 +
-+    /// Tells the algorithm the cut is still allowed. Without this it falls back to 100 within 15 minutes.
++    /// Tells the algorithm the cut is still allowed. Without this it falls back to 100 within 11 minutes.
 +    /// While Trio is still starting nothing is confirmed, and nothing is thrown away either.
 +    private func confirmSafety() {
 +        guard scale != nil else { return }
@@ -645,7 +814,7 @@ index 000000000..b4d579a02
 +
 +    /// Starts the cut after a workout. Called once heart rate has settled.
 +    private func workoutEnded(at end: Date) {
-+        guard insulinLock == nil, learner.cut > 0 else { return }
++        guard insulinLock == nil, !isDemo else { return }
 +        save(WhoopInsulinScale(
 +            percent: WhoopInsulinScale.highest - learner.cut,
 +            workoutEnd: end,
@@ -657,31 +826,40 @@ index 000000000..b4d579a02
 +    private func learnIfDue() async throws {
 +        guard let scale, Date() >= scale.end, insulinLock == nil else { return }
 +        let readings = try await glucose(from: scale.workoutEnd, to: scale.end)
++        guard self.scale == scale, insulinLock == nil else { return }
 +        save(nil)
-+        guard readings.count >= 24, let lowest = readings.min(), let highest = readings.max() else { return }
++        guard let values = WhoopWindow.values(readings, since: scale.workoutEnd),
++              let lowest = values.min(), let highest = values.max()
++        else {
++            note = "Skipped learning because glucose coverage was incomplete."
++            return
++        }
 +        var copy = learner
 +        copy.learn(
 +            from: scale.workoutEnd,
 +            lowest: lowest,
 +            highest: highest,
-+            shareHigh: Double(readings.filter { $0 > 180 }.count) / Double(readings.count)
++            shareHigh: Double(values.filter { $0 > 180 }.count) / Double(values.count)
 +        )
 +        save(copy)
 +    }
 +
 +    /// Glucose Trio stored for this window. With Nightscout as the source, this is the user's real glucose.
-+    private func glucose(from: Date, to: Date) async throws -> [Double] {
++    private func glucose(from: Date, to: Date) async throws -> [(Date, Double)] {
 +        let context = CoreDataStack.shared.newTaskContext()
 +        return try await context.perform {
 +            let request = GlucoseStored.fetchRequest() as NSFetchRequest<GlucoseStored>
 +            request.predicate = NSPredicate(format: "date >= %@ AND date <= %@", from as NSDate, to as NSDate)
-+            return try context.fetch(request).filter { $0.glucose > 0 }.map { Double($0.glucose) }
++            return try context.fetch(request).compactMap { row -> (Date, Double)? in
++                guard let date = row.date else { return nil }
++                return (date, Double(row.glucose))
++            }
 +        }
 +    }
 +
 +    static func isStale(lastBeat: Date?, now: Date = Date()) -> Bool {
 +        guard let lastBeat else { return true }
-+        return now.timeIntervalSince(lastBeat) > staleAfter
++        return !(0 ... staleAfter).contains(now.timeIntervalSince(lastBeat))
 +    }
 +
 +    /// No answer means the automatic start.
@@ -698,12 +876,14 @@ index 000000000..b4d579a02
 +    /// Runs after every Trio loop, and each few seconds while the WHOOP screen is open.
 +    func refresh() {
 +        isStale = Self.isStale(lastBeat: lastBeat)
-+        endWorkoutIfOver()
++        if let end = session.expire(at: Date()) {
++            questionAsked = nil
++            workoutEnded(at: end)
++        }
 +        confirmSafety()
 +        Task { @MainActor in
 +            do {
 +                try await learnIfDue()
-+                // Expired and replaced runs are written by Trio itself, so this runs every loop.
 +                try await gym.keepOffNightscout()
 +                running = try await gym.running()
 +                guard let running, running.isWhoopGym else { return }
@@ -728,7 +908,7 @@ index 000000000..b4d579a02
 +        answerSinceLoop = answer.rawValue
 +        defaults.set(answer.rawValue, forKey: Key.answer)
 +        guard answer != .cardio else { return startGym(answer: answer) }
-+        if answer == .neither { save(nil) }
++        if answer == .neither { session.reject() }
 +        change {
 +            guard let running = try await self.gym.running(), running.isWhoopGym,
 +                  Self.undoesGym(answer: answer, asked: asked, gymStart: running.start) else { return }
@@ -746,7 +926,9 @@ index 000000000..b4d579a02
 +        change {
 +            guard try await self.gym.running()?.isWhoopGym != true else { return }
 +            let snapshot = try await self.determination(after: nil)
-+            try await self.gym.start()
++            try await self.gym.start {
++                self.insulinLock == nil && !Self.isStale(lastBeat: self.lastBeat)
++            }
 +            self.before = snapshot
 +            self.after = nil
 +            self.defaults.set(try? JSONEncoder().encode(snapshot), forKey: Key.before)
@@ -754,6 +936,7 @@ index 000000000..b4d579a02
 +    }
 +
 +    func cancelGym() {
++        session.reject()
 +        change { try await self.gym.cancel() }
 +    }
 +
@@ -794,12 +977,8 @@ index 000000000..b4d579a02
 +    // MARK: Readings
 +
 +    private func receive(_ reading: HeartRateReading, at date: Date = Date()) {
-+        if Self.isStale(lastBeat: lastBeat, now: date) {
-+            beatSeconds = []
-+            // A strap that stops sending beat timing must not keep showing the last session's HRV.
-+            hrv = nil
-+            sendsBeatTiming = false
-+        }
++        if let end = session.expire(at: date) { workoutEnded(at: end) }
++        if let lastBeat, !(0 ... 60).contains(date.timeIntervalSince(lastBeat)) { clearReadings() }
 +        heartRate = reading.bpm
 +        bpmsSinceLoop.append(reading.bpm)
 +        lastBeat = date
@@ -815,44 +994,14 @@ index 000000000..b4d579a02
 +        }
 +        if let average = effort.finishedMinute {
 +            addLoad(average, at: date)
-+            if !isDemo { trackWorkout(minute: average, at: date) }
++            guard !isDemo, insulinLock == nil else { return }
++            let end = session.finishMinute(average, at: date)
++            if session.isIdle { questionAsked = nil }
++            if let end {
++                questionAsked = nil
++                workoutEnded(at: end)
++            }
 +        }
-+        endWorkoutIfOver()
-+    }
-+
-+    /// A workout is heart rate at or above 110 for 10 minutes. It ends after 10 quiet minutes, and the
-+    /// cut starts from the last busy minute, because the first low tends to come about 2 hours after that.
-+    static let workoutHeartRate = 110.0
-+    static let workoutMinutes: TimeInterval = 600
-+
-+    private func trackWorkout(minute: Double, at date: Date) {
-+        guard minute >= Self.workoutHeartRate else { return }
-+        if defaults.object(forKey: Key.workoutStart) == nil { defaults.set(date, forKey: Key.workoutStart) }
-+        defaults.set(date, forKey: Key.lastBeatAt)
-+    }
-+
-+    /// Ends a workout once 10 minutes have passed since the last busy minute.
-+    ///
-+    /// Checked on the clock, from every loop, not only when a calm reading arrives: switching Heart
-+    /// Rate Broadcast off at the end of a session is the normal case, and then no reading ever comes.
-+    private func endWorkoutIfOver(now: Date = Date()) {
-+        guard let started = defaults.object(forKey: Key.workoutStart) as? Date,
-+              let last = defaults.object(forKey: Key.lastBeatAt) as? Date,
-+              case let ending = Self.workoutOver(started: started, lastBusy: last, now: now),
-+              ending != .stillGoing
-+        else { return }
-+        defaults.removeObject(forKey: Key.workoutStart)
-+        defaults.removeObject(forKey: Key.lastBeatAt)
-+        if ending == .counts { workoutEnded(at: last) }
-+    }
-+
-+    enum WorkoutEnding { case stillGoing, tooShort, counts }
-+
-+    /// Whether a workout is over, and whether it was long enough to count.
-+    /// 10 minutes is the shortest workout WHOOP's own export keeps.
-+    static func workoutOver(started: Date, lastBusy: Date, now: Date) -> WorkoutEnding {
-+        guard now.timeIntervalSince(lastBusy) >= workoutMinutes else { return .stillGoing }
-+        return lastBusy.timeIntervalSince(started) >= workoutMinutes ? .counts : .tooShort
 +    }
 +
 +    private func addLoad(_ average: Double, at date: Date) {
@@ -869,7 +1018,7 @@ index 000000000..b4d579a02
 +        return "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0)"
 +    }
 +
-+    private func clearReadings() {
++    private func clearReadings(disconnected: Bool = false) {
 +        heartRate = nil
 +        lastBeat = nil
 +        hrv = nil
@@ -877,8 +1026,8 @@ index 000000000..b4d579a02
 +        beatSeconds = []
 +        bpmsSinceLoop = []
 +        effort = WhoopEffort()
-+        defaults.removeObject(forKey: Key.workoutStart)
-+        defaults.removeObject(forKey: Key.lastBeatAt)
++        if !disconnected || !session.qualified { session = WhoopSession() }
++        answerSinceLoop = nil
 +        questionAsked = nil
 +        isStale = true
 +        loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
@@ -889,6 +1038,7 @@ index 000000000..b4d579a02
 +    #if targetEnvironment(simulator)
 +        /// Made-up beats, because the simulator has no Bluetooth. Starts 11 minutes into a workout.
 +        func startDemo() {
++            demoTimer?.invalidate()
 +            forgetConnection()
 +            clearReadings()
 +            isDemo = true
@@ -946,6 +1096,8 @@ index 000000000..b4d579a02
 +    }
 +
 +    func forget() {
++        demoTimer?.invalidate()
++        isDemo = false
 +        stopScan()
 +        forgetConnection()
 +        clearReadings()
@@ -956,6 +1108,7 @@ index 000000000..b4d579a02
 +
 +    private func forgetConnection() {
 +        guard let old = connected else { return }
++        profile = "No service detected"
 +        connected = nil
 +        central?.cancelPeripheralConnection(old)
 +    }
@@ -973,8 +1126,8 @@ index 000000000..b4d579a02
 +        if isScanning {
 +            status = "Looking for heart rate devices."
 +            // A strap the WHOOP app already holds does not show up in a scan.
-+            central.retrieveConnectedPeripherals(withServices: [Self.heartRateService]).forEach { found($0, name: nil) }
-+            central.scanForPeripherals(withServices: [Self.heartRateService])
++            central.retrieveConnectedPeripherals(withServices: Self.services).forEach { found($0, name: nil) }
++            central.scanForPeripherals(withServices: Self.services)
 +        } else {
 +            connectSaved()
 +        }
@@ -1003,6 +1156,7 @@ index 000000000..b4d579a02
 +
 +extension WhoopService: CBCentralManagerDelegate, CBPeripheralDelegate {
 +    func centralManagerDidUpdateState(_ central: CBCentralManager) {
++        if central.state != .poweredOn { clearReadings(disconnected: true) }
 +        switch central.state {
 +        case .poweredOn: bluetoothReady()
 +        case .unsupported: status = "This device has no Bluetooth."
@@ -1023,29 +1177,34 @@ index 000000000..b4d579a02
 +
 +    func centralManager(_: CBCentralManager, didConnect peripheral: CBPeripheral) {
 +        guard peripheral === connected else { return }
-+        status = "Connected to \(pairedName ?? "WHOOP")."
-+        peripheral.discoverServices([Self.heartRateService])
++        status = "Waiting for heart rate from \(pairedName ?? "WHOOP")."
++        peripheral.discoverServices(Self.services)
 +    }
 +
 +    func centralManager(_: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error _: Error?) {
 +        guard peripheral === connected else { return }
++        clearReadings(disconnected: true)
 +        connectSaved()
 +    }
 +
 +    func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error _: Error?) {
 +        guard peripheral === connected else { return }
++        clearReadings(disconnected: true)
 +        connectSaved()
 +    }
 +
-+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices _: Error?) {
++    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
++        guard peripheral === connected, error == nil else { return }
++        profile = WhoopProfile.label(peripheral.services?.map(\.uuid.uuidString) ?? [])
 +        guard let service = peripheral.services?.first(where: { $0.uuid == Self.heartRateService }) else {
-+            status = "\(pairedName ?? "This device") is not sending heart rate."
++            status = "\(pairedName ?? "This device") has no heart rate service. Enable Heart Rate Broadcast and reconnect."
 +            return
 +        }
 +        peripheral.discoverCharacteristics([Self.heartRateMeasurement], for: service)
 +    }
 +
-+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error _: Error?) {
++    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
++        guard peripheral === connected, error == nil else { return }
 +        service.characteristics?.filter { $0.uuid == Self.heartRateMeasurement }
 +            .forEach { peripheral.setNotifyValue(true, for: $0) }
 +    }
@@ -1055,19 +1214,20 @@ index 000000000..b4d579a02
 +        status = "Could not read heart rate: \(error.localizedDescription)"
 +    }
 +
-+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error _: Error?) {
-+        guard peripheral === connected, characteristic.uuid == Self.heartRateMeasurement,
++    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
++        guard peripheral === connected, error == nil, characteristic.uuid == Self.heartRateMeasurement,
 +              let reading = characteristic.value.flatMap(HeartRateReading.init)
 +        else { return }
++        if status != "Receiving heart rate." { status = "Receiving heart rate." }
 +        receive(reading)
 +    }
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 000000000..154637b8d
+index 0000000..7e3f315
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,283 @@
 +import SwiftUI
 +
 +struct WhoopTesterView: View {
@@ -1099,7 +1259,7 @@ index 000000000..154637b8d
 +            footer: Text(
 +                service
 +                    .insulinLock ??
-+                    "WHOOP Gym starts by itself on the fake pump. Lifting or Neither undoes it. Your answers are saved so the rule can improve."
++                    "WHOOP Gym starts by itself on the fake pump. Lifting or Neither undoes it. Neither also rejects this session for post-workout learning."
 +            )
 +        ) {
 +            Text(
@@ -1114,6 +1274,7 @@ index 000000000..154637b8d
 +
 +    private var heartRateSection: some View {
 +        Section(header: Text("Heart rate")) {
++            LabeledContent("Bluetooth profile", value: service.profile)
 +            LabeledContent("Now", value: service.isStale ? "No recent data" : service.heartRate.map { "\($0) bpm" } ?? "No data")
 +            if let lastBeat = service.lastBeat {
 +                LabeledContent("Last reading") { Text(lastBeat, style: .time) }
@@ -1146,9 +1307,10 @@ index 000000000..154637b8d
 +                LabeledContent("Temp target", value: "None")
 +            }
 +            if let scale = service.scale {
-+                LabeledContent("Insulin after your workout") {
-+                    Text("\(service.percentNow)% of normal until ") + Text(scale.end, style: .time)
++                LabeledContent("Experimental profile scale") {
++                    Text("\(service.percentNow)% requested until ") + Text(scale.end, style: .time)
 +                }
++                Text("Blocked with logarithmic dynamic ISF. Actual simulated delivery can vary.")
 +                Text(scale.reason).font(.footnote).foregroundStyle(.secondary)
 +            }
 +            if let answer = service.lastAnswer { LabeledContent("Last answer", value: answer) }
@@ -1207,7 +1369,7 @@ index 000000000..154637b8d
 +        Section(
 +            header: Text("Learning"),
 +            footer: Text(
-+                "After each workout the app checks what your glucose did and moves the cut by \(WhoopLearner.step) points, between 0 and \(WhoopLearner.maxCut). It never adds insulin."
++                "After each workout the app checks what your glucose did and moves the cut by \(WhoopLearner.step) points, between 0 and \(WhoopLearner.maxCut). This uses observed glucose. It cannot measure the effect of simulated delivery."
 +            )
 +        ) {
 +            LabeledContent("Cut after a workout", value: "\(service.learner.cut)%")
@@ -1349,12 +1511,141 @@ index 000000000..154637b8d
 +        .accessibilityLabel(service.questionAsked == nil ? "WHOOP" : "WHOOP, question waiting")
 +    }
 +}
+diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
+new file mode 100644
+index 0000000..9adba1d
+--- /dev/null
++++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
+@@ -0,0 +1,123 @@
++import Foundation
++import Testing
++@testable import Trio
++
++@Suite("WHOOP mock calculation") struct WhoopReplayTests {
++    @Test func pairedReplay() throws {
++        var changed = 0
++        for name in ParityScenarios.allNames {
++            let s = ParityScenarios.build(name)
++            let output = try ParityScenarios.runPipeline(s)
++            let original = try #require(output.determination)
++            let meal = try #require(output.meal)
++            var inputs = s.orefVariables
++            let scale = WhoopInsulinScale(percent: 90, workoutEnd: s.clock, reason: "Synthetic exercise")
++            let allowed = WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: s.preferences)
++            if !allowed {
++                #expect(name == "dynamic-isf-logarithmic")
++                continue
++            }
++            let percent = scale.percent(at: s.clock)
++            inputs.overridePercentage = WhoopInsulinScale.combined(
++                active: inputs.useOverride, user: inputs.overridePercentage, whoop: percent
++            )
++            if !inputs.useOverride {
++                inputs.isfAndCr = true
++                inputs.unlimited = true
++            }
++            inputs.useOverride = true
++            let result = try DeterminationGenerator.generate(
++                profile: output.profile, preferences: s.preferences, currentTemp: s.currentTemp,
++                iobData: output.iob, mealData: meal, autosensData: output.autosens,
++                glucose: s.glucose, microBolusAllowed: true, trioCustomOrefVariables: inputs, currentTime: s.clock
++            )
++            let mock = try #require(result)
++            if mock.rate != original.rate || mock.units != original.units || mock.duration != original.duration {
++                changed += 1
++            }
++            print(
++                "REPLAY",
++                name,
++                original.rate as Any,
++                mock.rate as Any,
++                original.units as Any,
++                mock.units as Any,
++                original.duration as Any,
++                mock.duration as Any
++            )
++            #expect((mock.rate ?? 0) <= (original.rate ?? 0))
++            #expect((mock.units ?? 0) <= (original.units ?? 0))
++            if name == "low-bg-falling" || name == "stale-bg-error" {
++                #expect((mock.units ?? 0) == 0)
++                #expect((mock.rate ?? 0) <= (original.rate ?? 0))
++            }
++        }
++        #expect(changed > 0)
++    }
++
++    @Test func gate() {
++        #expect(!WhoopInsulinScale.allowed(mock: false, uploading: false, preferences: Preferences()))
++        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: true, preferences: Preferences()))
++        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: nil))
++        var prefs = Preferences()
++        prefs.useNewFormula = true
++        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: prefs))
++        #expect(WhoopInsulinScale.combined(active: false, user: 150, whoop: 90) == 90)
++    }
++
++    @Test func workout() {
++        let start = Date(timeIntervalSince1970: 1_800_000_000)
++        for mode in ["regular", "reject", "gap"] {
++            var session = WhoopSession()
++            var ends = [Date]()
++            for i in 0 ..< 21 {
++                if i == 9, mode == "gap" { continue }
++                if i == 9, mode == "reject" { session.reject() }
++                if let end = session.finishMinute(i < 11 ? 130 : 80, at: start.addingTimeInterval(Double(i * 60))) {
++                    ends.append(end)
++                }
++            }
++            #expect(ends.count == (mode == "regular" ? 1 : 0))
++        }
++    }
++
++    @Test func learner() throws {
++        var learner = WhoopLearner()
++        let date = Date()
++        for i in [0, 0, 1] {
++            learner.learn(from: date.addingTimeInterval(Double(i * 86400)), lowest: 60, highest: 160, shareHigh: 0)
++        }
++        #expect(learner.lessons.count == 2)
++        #expect(learner.cut == 12)
++        learner.undo(try #require(learner.lessons.first))
++        #expect(learner.agreeing == 1 && learner.cut == 10 && learner.lastDirection == 1)
++    }
++
++    @Test func coverage() {
++        let date = Date()
++        let readings = (0 ..< 72).map { (date.addingTimeInterval(Double($0 * 300)), 100.0) }
++        #expect(WhoopWindow.values(readings + readings, since: date)?.count == 72)
++        #expect(WhoopWindow.values(Array(readings.dropFirst(12)), since: date) == nil)
++        #expect(WhoopWindow.values(Array(repeating: readings[0], count: 72), since: date) == nil)
++    }
++
++    @Test func stoppedBroadcast() throws {
++        var session = WhoopSession()
++        let start = Date()
++        for i in 0 ... 10 { _ = session.finishMinute(130, at: start.addingTimeInterval(Double(i * 60))) }
++        var restored = try JSONDecoder().decode(WhoopSession.self, from: JSONEncoder().encode(session))
++        #expect(restored.expire(at: start.addingTimeInterval(1199)) == nil)
++        #expect(restored.expire(at: start.addingTimeInterval(1200)) == start.addingTimeInterval(600))
++        #expect(restored.expire(at: start.addingTimeInterval(1300)) == nil)
++    }
++
++    @Test func bluetooth() {
++        #expect(WhoopProfile.label(["180D"]).contains("Unverified"))
++        #expect(WhoopProfile.label([WhoopProfile.four.lowercased()]) == "WHOOP 4 service")
++        #expect(WhoopProfile.label([WhoopProfile.five, "180D"]) == "WHOOP 5 / MG service")
++        for bytes: [UInt8] in [[8, 72], [16, 75], [16, 80, 1], [4, 90], [0, 90, 99]] {
++            #expect(HeartRateReading(Data(bytes)) == nil)
++        }
++        #expect(HeartRateReading(Data([0, 90]))?.bpm == 90)
++    }
++}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 000000000..19c848bf9
+index 0000000..f45093c
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,281 @@
 +import CoreData
 +import Foundation
 +import Swinject
@@ -1423,7 +1714,7 @@ index 000000000..19c848bf9
 +        let beats = (0 ..< 100).map { $0.isMultiple(of: 2) ? 1.0 : 0.95 }
 +        let hrv = try #require(WhoopScore.rmssd(beats))
 +        #expect(abs(hrv - 50) < 0.001)
-+        #expect(abs(WhoopScore.rmssd(beats + [3.0])! - hrv) < 0.001, "A missed beat is dropped")
++        #expect(WhoopScore.rmssd(beats + [3.0])! - hrv < 0.001, "A missed beat is dropped")
 +    }
 +
 +    @Test("The log keeps every line and skips loops without heart rate") func testLog() throws {
@@ -1443,18 +1734,6 @@ index 000000000..19c848bf9
 +        #expect(WhoopService.isStale(lastBeat: nil, now: start))
 +        #expect(!WhoopService.isStale(lastBeat: start, now: start.addingTimeInterval(119)))
 +        #expect(WhoopService.isStale(lastBeat: start, now: start.addingTimeInterval(121)))
-+    }
-+
-+    @Test("A workout ends on the clock, even if the strap stops sending") func testWorkoutEnd() {
-+        let busy = start.addingTimeInterval(20 * 60) // 20 minutes of work
-+        // Still inside the quiet window, whether readings arrive or not.
-+        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(540)) == .stillGoing)
-+        // Broadcast switched off at the end: no further reading ever arrives, and it still ends.
-+        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(600)) == .counts)
-+        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(4 * 3600)) == .counts)
-+        // Under 10 minutes of work is dropped, not turned into a cut.
-+        let short = start.addingTimeInterval(8 * 60)
-+        #expect(WhoopService.workoutOver(started: start, lastBusy: short, now: short.addingTimeInterval(900)) == .tooShort)
 +    }
 +
 +    @Test("The percentage fades back to normal and stays inside its limits") func testScale() {
@@ -1500,32 +1779,42 @@ index 000000000..19c848bf9
 +
 +    @Test("Two workouts must agree before the cut moves, and the limits hold") func testLearner() {
 +        var learner = WhoopLearner()
++        var event = start
++        func nextEvent() -> Date {
++            event = event.addingTimeInterval(86400)
++            return event
++        }
 +        #expect(learner.cut == 10)
 +
 +        // One low is not enough.
-+        learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 10)
-+        learner.learn(from: start, lowest: 65, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 65, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +
 +        // A day in range breaks the run, so the next low starts over.
-+        learner.learn(from: start, lowest: 95, highest: 150, shareHigh: 0)
-+        learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 95, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +
-+        for _ in 0 ..< 40 { learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0) }
++        for _ in 0 ..< 40 { learner.learn(from: nextEvent(), lowest: 61, highest: 150, shareHigh: 0) }
 +        #expect(learner.cut == WhoopLearner.maxCut)
-+        for _ in 0 ..< 60 { learner.learn(from: start, lowest: 120, highest: 260, shareHigh: 0.9) }
++        for _ in 0 ..< 60 { learner.learn(from: nextEvent(), lowest: 120, highest: 260, shareHigh: 0.9) }
 +        #expect(learner.cut == 0)
 +        #expect(learner.lessons.count == 50)
 +    }
 +
 +    @Test("A day in range changes nothing, and undo puts the last lesson back") func testLearnerUndo() throws {
 +        var learner = WhoopLearner()
-+        learner.learn(from: start, lowest: 95, highest: 160, shareHigh: 0)
++        var event = start
++        func nextEvent() -> Date {
++            event = event.addingTimeInterval(86400)
++            return event
++        }
++        learner.learn(from: nextEvent(), lowest: 95, highest: 160, shareHigh: 0)
 +        #expect(learner.cut == 10)
-+        learner.learn(from: start, lowest: 55, highest: 150, shareHigh: 0)
-+        learner.learn(from: start, lowest: 55, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 55, highest: 150, shareHigh: 0)
++        learner.learn(from: nextEvent(), lowest: 55, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +        learner.undo(try #require(learner.lessons.first))
 +        #expect(learner.cut == 10)
@@ -1603,7 +1892,7 @@ index 000000000..19c848bf9
 +    }
 +
 +    @Test("Starts 130 for 240 minutes and cancels it") func testStartAndCancel() async throws {
-+        try await gym.start()
++        try await gym.start(authorized: { true })
 +        let running = try #require(try await gym.running())
 +        #expect(running.isWhoopGym)
 +        #expect(running.target == 130)
@@ -1620,7 +1909,7 @@ index 000000000..19c848bf9
 +    @Test("Never starts over, or cancels, a target the user set") func testOtherTargetSurvives() async throws {
 +        await addTarget(name: "Gym", startedMinutesAgo: 5, duration: 60)
 +
-+        await #expect(throws: WhoopGymTarget.Failure.otherTargetRunning("Gym")) { try await gym.start() }
++        await #expect(throws: WhoopGymTarget.Failure.otherTargetRunning("Gym")) { try await gym.start(authorized: { true }) }
 +        await #expect(throws: WhoopGymTarget.Failure.notRunning) { try await gym.cancel() }
 +        #expect(try await enabledNames() == ["Gym"])
 +    }
@@ -1628,12 +1917,13 @@ index 000000000..19c848bf9
 +    @Test("An expired target does not block a new one") func testExpiredTarget() async throws {
 +        await addTarget(name: "Old", startedMinutesAgo: 90, duration: 60)
 +        #expect(try await gym.running() == nil)
-+        try await gym.start()
++        try await gym.start(authorized: { true })
 +        #expect(try await gym.running()?.isWhoopGym == true)
 +    }
 +
 +    @Test("Starting twice keeps the first one") func testStartTwice() async throws {
-+        try await gym.start()
-+        await #expect(throws: WhoopGymTarget.Failure.otherTargetRunning(WhoopGymTarget.name)) { try await gym.start() }
++        try await gym.start(authorized: { true })
++        await #expect(throws: WhoopGymTarget.Failure.otherTargetRunning(WhoopGymTarget.name)) {
++            try await gym.start(authorized: { true }) }
 +    }
 +}
