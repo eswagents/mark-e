@@ -93,10 +93,10 @@ index e9d10682f..7cd57f073 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 000000000..65d97e02d
+index 000000000..b4d579a02
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,936 @@
+@@ -0,0 +1,965 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -167,6 +167,8 @@ index 000000000..65d97e02d
 +            minute = nil
 +            highMinutes = 0
 +            lowMinutes = 0
++            // Without this, a strap taken off and put back on mid-workout can never ask again.
++            asked = false
 +        }
 +        lastBeat = date
 +
@@ -256,8 +258,9 @@ index 000000000..65d97e02d
 +    static let key = "whoop.scale"
 +    /// When the service last confirmed a fake pump with upload off.
 +    static let confirmedKey = "whoop.scaleConfirmedAt"
-+    /// The confirmation must be newer than this. Trio loops every 5 minutes.
-+    static let confirmedWithin: TimeInterval = 900
++    /// The confirmation must be newer than this. Trio loops every 5 minutes, so this allows
++    /// one missed loop and no more: a pump swapped in between cannot inherit a running cut.
++    static let confirmedWithin: TimeInterval = 660
 +    /// Covers the first low, which in one user's two years of records came about 2 hours after a workout.
 +    static let hours: Double = 6
 +
@@ -319,14 +322,15 @@ index 000000000..65d97e02d
 +    /// The fake pump never changes real glucose, so a lesson can never show that its own cut worked.
 +    /// Needing two in a row stops one odd day pushing the cut up, and up again, to the limit.
 +    /// `lowest` and `highest` are the glucose range in the hours after the workout.
-+    mutating func learn(from date: Date, lowest: Double, highest: Double, minutesHigh: Double) {
++    /// `shareHigh` is the share of readings above 180, so the reading interval does not matter.
++    mutating func learn(from date: Date, lowest: Double, highest: Double, shareHigh: Double) {
 +        let before = cut
 +        let direction: Int
 +        var reason: String
 +        if lowest < 70 {
 +            direction = 1
 +            reason = "Low of \(Int(lowest)) after this workout."
-+        } else if minutesHigh > 0.5 * Self.hoursWatched * 60, highest > 180 {
++        } else if shareHigh > 0.5, highest > 180 {
 +            direction = -1
 +            reason = "No low, but above 180 for most of the time after."
 +        } else {
@@ -348,8 +352,6 @@ index 000000000..65d97e02d
 +        lessons.insert(Lesson(date: date, cutBefore: before, cutAfter: cut, reason: reason), at: 0)
 +        lessons = Array(lessons.prefix(50))
 +    }
-+
-+    static let hoursWatched = WhoopInsulinScale.hours
 +
 +    /// Puts the cut back to what it was before this lesson, and drops it from the list.
 +    mutating func undo(_ lesson: Lesson) {
@@ -460,7 +462,7 @@ index 000000000..65d97e02d
 +    }
 +
 +    /// Marks our entries as already sent, so turning upload on later does not send them.
-+    private func keepOffNightscout() async throws {
++    func keepOffNightscout() async throws {
 +        let context = contextProvider()
 +        try await context.perform {
 +            let named = NSPredicate(format: "name == %@", Self.name)
@@ -662,7 +664,7 @@ index 000000000..65d97e02d
 +            from: scale.workoutEnd,
 +            lowest: lowest,
 +            highest: highest,
-+            minutesHigh: Double(readings.filter { $0 > 180 }.count) * 5
++            shareHigh: Double(readings.filter { $0 > 180 }.count) / Double(readings.count)
 +        )
 +        save(copy)
 +    }
@@ -696,10 +698,13 @@ index 000000000..65d97e02d
 +    /// Runs after every Trio loop, and each few seconds while the WHOOP screen is open.
 +    func refresh() {
 +        isStale = Self.isStale(lastBeat: lastBeat)
++        endWorkoutIfOver()
 +        confirmSafety()
 +        Task { @MainActor in
 +            do {
 +                try await learnIfDue()
++                // Expired and replaced runs are written by Trio itself, so this runs every loop.
++                try await gym.keepOffNightscout()
 +                running = try await gym.running()
 +                guard let running, running.isWhoopGym else { return }
 +                after = try await determination(after: running.start)
@@ -789,7 +794,12 @@ index 000000000..65d97e02d
 +    // MARK: Readings
 +
 +    private func receive(_ reading: HeartRateReading, at date: Date = Date()) {
-+        if Self.isStale(lastBeat: lastBeat, now: date) { beatSeconds = [] }
++        if Self.isStale(lastBeat: lastBeat, now: date) {
++            beatSeconds = []
++            // A strap that stops sending beat timing must not keep showing the last session's HRV.
++            hrv = nil
++            sendsBeatTiming = false
++        }
 +        heartRate = reading.bpm
 +        bpmsSinceLoop.append(reading.bpm)
 +        lastBeat = date
@@ -805,8 +815,9 @@ index 000000000..65d97e02d
 +        }
 +        if let average = effort.finishedMinute {
 +            addLoad(average, at: date)
-+            trackWorkout(minute: average, at: date)
++            if !isDemo { trackWorkout(minute: average, at: date) }
 +        }
++        endWorkoutIfOver()
 +    }
 +
 +    /// A workout is heart rate at or above 110 for 10 minutes. It ends after 10 quiet minutes, and the
@@ -815,17 +826,33 @@ index 000000000..65d97e02d
 +    static let workoutMinutes: TimeInterval = 600
 +
 +    private func trackWorkout(minute: Double, at date: Date) {
-+        let started = defaults.object(forKey: Key.workoutStart) as? Date
-+        guard minute < Self.workoutHeartRate else {
-+            if started == nil { defaults.set(date, forKey: Key.workoutStart) }
-+            defaults.set(date, forKey: Key.lastBeatAt)
-+            return
-+        }
-+        guard let started, let last = defaults.object(forKey: Key.lastBeatAt) as? Date,
-+              date.timeIntervalSince(last) >= Self.workoutMinutes else { return }
++        guard minute >= Self.workoutHeartRate else { return }
++        if defaults.object(forKey: Key.workoutStart) == nil { defaults.set(date, forKey: Key.workoutStart) }
++        defaults.set(date, forKey: Key.lastBeatAt)
++    }
++
++    /// Ends a workout once 10 minutes have passed since the last busy minute.
++    ///
++    /// Checked on the clock, from every loop, not only when a calm reading arrives: switching Heart
++    /// Rate Broadcast off at the end of a session is the normal case, and then no reading ever comes.
++    private func endWorkoutIfOver(now: Date = Date()) {
++        guard let started = defaults.object(forKey: Key.workoutStart) as? Date,
++              let last = defaults.object(forKey: Key.lastBeatAt) as? Date,
++              case let ending = Self.workoutOver(started: started, lastBusy: last, now: now),
++              ending != .stillGoing
++        else { return }
 +        defaults.removeObject(forKey: Key.workoutStart)
-+        // 10 minutes is the shortest workout WHOOP's own export keeps.
-+        if last.timeIntervalSince(started) >= Self.workoutMinutes { workoutEnded(at: last) }
++        defaults.removeObject(forKey: Key.lastBeatAt)
++        if ending == .counts { workoutEnded(at: last) }
++    }
++
++    enum WorkoutEnding { case stillGoing, tooShort, counts }
++
++    /// Whether a workout is over, and whether it was long enough to count.
++    /// 10 minutes is the shortest workout WHOOP's own export keeps.
++    static func workoutOver(started: Date, lastBusy: Date, now: Date) -> WorkoutEnding {
++        guard now.timeIntervalSince(lastBusy) >= workoutMinutes else { return .stillGoing }
++        return lastBusy.timeIntervalSince(started) >= workoutMinutes ? .counts : .tooShort
 +    }
 +
 +    private func addLoad(_ average: Double, at date: Date) {
@@ -850,6 +877,8 @@ index 000000000..65d97e02d
 +        beatSeconds = []
 +        bpmsSinceLoop = []
 +        effort = WhoopEffort()
++        defaults.removeObject(forKey: Key.workoutStart)
++        defaults.removeObject(forKey: Key.lastBeatAt)
 +        questionAsked = nil
 +        isStale = true
 +        loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
@@ -1322,10 +1351,10 @@ index 000000000..154637b8d
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 000000000..92e82f5c0
+index 000000000..19c848bf9
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,282 @@
 +import CoreData
 +import Foundation
 +import Swinject
@@ -1394,7 +1423,7 @@ index 000000000..92e82f5c0
 +        let beats = (0 ..< 100).map { $0.isMultiple(of: 2) ? 1.0 : 0.95 }
 +        let hrv = try #require(WhoopScore.rmssd(beats))
 +        #expect(abs(hrv - 50) < 0.001)
-+        #expect(WhoopScore.rmssd(beats + [3.0])! - hrv < 0.001, "A missed beat is dropped")
++        #expect(abs(WhoopScore.rmssd(beats + [3.0])! - hrv) < 0.001, "A missed beat is dropped")
 +    }
 +
 +    @Test("The log keeps every line and skips loops without heart rate") func testLog() throws {
@@ -1414,6 +1443,18 @@ index 000000000..92e82f5c0
 +        #expect(WhoopService.isStale(lastBeat: nil, now: start))
 +        #expect(!WhoopService.isStale(lastBeat: start, now: start.addingTimeInterval(119)))
 +        #expect(WhoopService.isStale(lastBeat: start, now: start.addingTimeInterval(121)))
++    }
++
++    @Test("A workout ends on the clock, even if the strap stops sending") func testWorkoutEnd() {
++        let busy = start.addingTimeInterval(20 * 60) // 20 minutes of work
++        // Still inside the quiet window, whether readings arrive or not.
++        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(540)) == .stillGoing)
++        // Broadcast switched off at the end: no further reading ever arrives, and it still ends.
++        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(600)) == .counts)
++        #expect(WhoopService.workoutOver(started: start, lastBusy: busy, now: busy.addingTimeInterval(4 * 3600)) == .counts)
++        // Under 10 minutes of work is dropped, not turned into a cut.
++        let short = start.addingTimeInterval(8 * 60)
++        #expect(WhoopService.workoutOver(started: start, lastBusy: short, now: short.addingTimeInterval(900)) == .tooShort)
 +    }
 +
 +    @Test("The percentage fades back to normal and stays inside its limits") func testScale() {
@@ -1462,29 +1503,29 @@ index 000000000..92e82f5c0
 +        #expect(learner.cut == 10)
 +
 +        // One low is not enough.
-+        learner.learn(from: start, lowest: 61, highest: 150, minutesHigh: 0)
++        learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 10)
-+        learner.learn(from: start, lowest: 65, highest: 150, minutesHigh: 0)
++        learner.learn(from: start, lowest: 65, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +
 +        // A day in range breaks the run, so the next low starts over.
-+        learner.learn(from: start, lowest: 95, highest: 150, minutesHigh: 0)
-+        learner.learn(from: start, lowest: 61, highest: 150, minutesHigh: 0)
++        learner.learn(from: start, lowest: 95, highest: 150, shareHigh: 0)
++        learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +
-+        for _ in 0 ..< 40 { learner.learn(from: start, lowest: 61, highest: 150, minutesHigh: 0) }
++        for _ in 0 ..< 40 { learner.learn(from: start, lowest: 61, highest: 150, shareHigh: 0) }
 +        #expect(learner.cut == WhoopLearner.maxCut)
-+        for _ in 0 ..< 60 { learner.learn(from: start, lowest: 120, highest: 260, minutesHigh: 300) }
++        for _ in 0 ..< 60 { learner.learn(from: start, lowest: 120, highest: 260, shareHigh: 0.9) }
 +        #expect(learner.cut == 0)
 +        #expect(learner.lessons.count == 50)
 +    }
 +
 +    @Test("A day in range changes nothing, and undo puts the last lesson back") func testLearnerUndo() throws {
 +        var learner = WhoopLearner()
-+        learner.learn(from: start, lowest: 95, highest: 160, minutesHigh: 0)
++        learner.learn(from: start, lowest: 95, highest: 160, shareHigh: 0)
 +        #expect(learner.cut == 10)
-+        learner.learn(from: start, lowest: 55, highest: 150, minutesHigh: 0)
-+        learner.learn(from: start, lowest: 55, highest: 150, minutesHigh: 0)
++        learner.learn(from: start, lowest: 55, highest: 150, shareHigh: 0)
++        learner.learn(from: start, lowest: 55, highest: 150, shareHigh: 0)
 +        #expect(learner.cut == 12)
 +        learner.undo(try #require(learner.lessons.first))
 +        #expect(learner.cut == 10)
