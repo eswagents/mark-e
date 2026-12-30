@@ -248,10 +248,10 @@ index c62d647ad..86a528283 100644
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..b8a8666b2
+index 000000000..675f11b67
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,2033 @@
+@@ -0,0 +1,2061 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -477,6 +477,34 @@ index 000000000..b8a8666b2
 +            return "Using half the usual cut, and treating this as untested: your WHOOP history had no sessions of this kind to learn from. \(fade)"
 +        }
 +        return "After your workout. \(fade)"
++    }
++}
++
++// MARK: - Saying the gym is coming, before it starts
++
++/// A reactive cut cannot take back insulin already delivered, so Evan asked for a way to say a
++/// session is coming. It deliberately reuses the WHOOP Gym target and its name, so every guard in
++/// `WhoopGymLock` and the enactment gate applies to it with no new unguarded path.
++///
++/// The risk this carries is the opposite of the usual one: if the session never happens, the target
++/// has been holding insulin back for nothing. So waiting is bounded in two independent ways. The
++/// temp target's own duration expires it even if the app never runs again, and `expiry` cancels it
++/// once the session is clearly not coming.
++enum WhoopPreGym {
++    /// How long ahead "in about an hour" is taken to mean.
++    static let lead: TimeInterval = 60 * 60
++    /// Waiting this much past the lead means the session is not coming after all.
++    static let grace: TimeInterval = 30 * 60
++    /// The temp target's own duration, matching lead plus grace, so an app that never wakes still
++    /// stops holding insulin back at the same moment `expiry` would have cancelled it.
++    static var minutes: Decimal { Decimal((lead + grace) / 60) }
++
++    /// Why an early gym target should be given up on, in plain words, or nil to leave it running.
++    static func expiry(startedAt: Date, now: Date, workoutStarted: Bool) -> String? {
++        // Once a session is under way the ordinary WHOOP flow owns the target.
++        guard !workoutStarted else { return nil }
++        guard now.timeIntervalSince(startedAt) > lead + grace else { return nil }
++        return "No workout started within \(Int((lead + grace) / 60)) minutes, so the early gym target was cancelled."
 +    }
 +}
 +
@@ -2346,10 +2374,10 @@ index e9d10682f..7cd57f073 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 000000000..ca78e629f
+index 000000000..f6cff8491
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1414 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2387,6 +2415,11 @@ index 000000000..ca78e629f
 +        let start: Date
 +        let end: Date
 +        var isWhoopGym: Bool { name == WhoopGymTarget.name }
++        /// An early target is the same guarded WHOOP Gym target, told apart by its shorter length,
++        /// so saying the gym is coming needs no stored state of its own to survive a restart.
++        var isEarlyGym: Bool {
++            isWhoopGym && Int(end.timeIntervalSince(start) / 60) == Int(truncating: WhoopPreGym.minutes as NSNumber)
++        }
 +    }
 +
 +    let resolver: Resolver
@@ -2446,7 +2479,7 @@ index 000000000..ca78e629f
 +        }
 +    }
 +
-+    func start(authorized: () -> Bool) async throws {
++    func start(minutes: Decimal = Self.minutes, authorized: () -> Bool) async throws {
 +        if let other = try await running() { throw Failure.otherTargetRunning(other.name) }
 +        guard authorized() else { throw Failure.locked }
 +        let row = try await resolver.resolve(TempTargetsStorage.self)!.storeTempTarget(tempTarget: TempTarget(
@@ -2454,7 +2487,7 @@ index 000000000..ca78e629f
 +            createdAt: Date(),
 +            targetTop: Self.target,
 +            targetBottom: Self.target,
-+            duration: Self.minutes,
++            duration: minutes,
 +            enteredBy: TempTarget.local,
 +            reason: TempTarget.custom,
 +            isPreset: false,
@@ -3024,6 +3057,27 @@ index 000000000..ca78e629f
 +                running = try await gym.running()
 +                guard let running, running.isWhoopGym else { return }
 +                after = try await determination(after: running.start)
++                // An early target holds insulin back for a session that has not happened yet, so
++                // stop waiting once it is clearly not coming. The target's own duration expires it
++                // too, for the case where the app never wakes to run this.
++                if running.isEarlyGym,
++                   let reason = WhoopPreGym.expiry(
++                       startedAt: running.start,
++                       now: Date(),
++                       workoutStarted: activeStart != nil
++                   )
++                {
++                    try await gym.cancel()
++                    self.running = nil
++                    note = reason
++                    recordDelivery(WhoopDeliveryReceipt(
++                        action: "gym_cancel",
++                        stage: .cancelled,
++                        targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
++                        detail: reason
++                    ))
++                    return
++                }
 +                // Ask the whole lock, not just the pump: turning Nightscout upload on while the
 +                // target runs used to leave it running, where another Trio could import it.
 +                if let reason = gym.lock() {
@@ -3112,6 +3166,52 @@ index 000000000..ca78e629f
 +            self.before = snapshot
 +            self.after = nil
 +            self.defaults.set(try? JSONEncoder().encode(snapshot), forKey: Key.before)
++        }
++    }
++
++    /// Evan says a session is coming, so the target goes on before it starts. A cut that only
++    /// reacts to a finished workout cannot take back insulin already delivered.
++    ///
++    /// Unlike the automatic start this does not require a fresh heart rate, because he is telling
++    /// the app himself rather than the strap inferring it. It still obeys the insulin lock, and the
++    /// target it sets is the ordinary WHOOP Gym target, so every other guard applies unchanged.
++    func startEarlyGym() {
++        let target = Double(truncating: WhoopGymTarget.target as NSNumber)
++        if let lock = insulinLock {
++            note = lock
++            recordDelivery(WhoopDeliveryReceipt(action: "gym_start_early", stage: .blocked, targetMGDL: target, detail: lock))
++            return
++        }
++        change {
++            guard try await self.gym.running()?.isWhoopGym != true else {
++                self.note = "A WHOOP Gym target is already running."
++                return
++            }
++            self.recordDelivery(WhoopDeliveryReceipt(
++                action: "gym_start_early",
++                stage: .requested,
++                targetMGDL: target,
++                whoopScalePercent: self.percentNow,
++                detail: "Requested an early WHOOP Gym target"
++            ))
++            do {
++                try await self.gym.start(minutes: WhoopPreGym.minutes) { self.insulinLock == nil }
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "gym_start_early",
++                    stage: .enacted,
++                    targetMGDL: target,
++                    whoopScalePercent: self.percentNow,
++                    detail: "Early WHOOP Gym target set for \(Int(truncating: WhoopPreGym.minutes as NSNumber)) minutes"
++                ))
++            } catch {
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "gym_start_early",
++                    stage: .failed,
++                    targetMGDL: target,
++                    detail: error.localizedDescription
++                ))
++                throw error
++            }
 +        }
 +    }
 +
@@ -3694,10 +3794,10 @@ index 000000000..ca78e629f
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 000000000..3825d1d10
+index 000000000..48ed5b873
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,684 @@
 +import SwiftUI
 +import UniformTypeIdentifiers
 +
@@ -3899,7 +3999,7 @@ index 000000000..3825d1d10
 +            )
 +        ) {
 +            if let running = service.running {
-+                LabeledContent(running.name) {
++                LabeledContent(running.isEarlyGym ? "\(running.name), before the session" : running.name) {
 +                    Text("\(running.target.formatted()) mg/dL until ") + Text(running.end, style: .time)
 +                }
 +                if running.isWhoopGym {
@@ -3908,6 +4008,8 @@ index 000000000..3825d1d10
 +                }
 +            } else {
 +                LabeledContent("Temp target", value: "None")
++                // A cut that only reacts to a finished workout cannot take back insulin already given.
++                Button("Gym in about an hour") { service.startEarlyGym() }.disabled(service.isBusy)
 +            }
 +            if let scale = service.scale {
 +                LabeledContent("Experimental profile scale") {
@@ -4416,10 +4518,10 @@ index f73465e32..74416f961 100644
          }
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 000000000..90d01cc94
+index 000000000..a2700539e
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,1211 @@
+@@ -0,0 +1,1248 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -5569,7 +5671,7 @@ index 000000000..90d01cc94
 +        return (c / (c + target - 100) * 100).rounded() / 100
 +    }
 +
-+    @Test("The target it picks really does produce the cut, by oref's own formula")  func targetRoundTripsThroughOref() throws {
++    @Test("The target it picks really does produce the cut, by oref's own formula") func targetRoundTripsThroughOref() throws {
 +        for halfBasal in [120.0, 140.0, 160.0, 180.0] {
 +            for cut in [5, 10, 15, 20, 25, 30] {
 +                guard let target = WhoopTargetCut.target(forCutPercent: cut, halfBasalTarget: halfBasal) else { continue }
@@ -5589,7 +5691,7 @@ index 000000000..90d01cc94
 +        }
 +    }
 +
-+    @Test("The documented example lands where Trio's default settings say it should")  func knownExample() throws {
++    @Test("The documented example lands where Trio's default settings say it should") func knownExample() throws {
 +        // halfBasal 160 is Trio's default, so c is 60. A 30% cut needs 100 + 60 * 0.3/0.7 = 125.7.
 +        let target = try #require(WhoopTargetCut.target(forCutPercent: 30, halfBasalTarget: 160))
 +        #expect(target == 126)
@@ -5598,7 +5700,7 @@ index 000000000..90d01cc94
 +        #expect(abs(WhoopTargetCut.cutPercent(forTarget: 130, halfBasalTarget: 160) - 33) < 0.001)
 +    }
 +
-+    @Test("Nothing to do, and settings that cannot deliver, both return no target")  func refusesWhatItCannotDo() {
++    @Test("Nothing to do, and settings that cannot deliver, both return no target") func refusesWhatItCannotDo() {
 +        #expect(WhoopTargetCut.target(forCutPercent: 0, halfBasalTarget: 160) == nil)
 +        #expect(WhoopTargetCut.target(forCutPercent: -5, halfBasalTarget: 160) == nil)
 +        #expect(WhoopTargetCut.target(forCutPercent: 100, halfBasalTarget: 160) == nil)
@@ -5611,7 +5713,7 @@ index 000000000..90d01cc94
 +        #expect(WhoopTargetCut.cutPercent(forTarget: 90, halfBasalTarget: 160) == 0)
 +    }
 +
-+    @Test("A cut needing a target above the ceiling is refused, not silently shrunk")  func respectsTheCeiling() {
++    @Test("A cut needing a target above the ceiling is refused, not silently shrunk") func respectsTheCeiling() {
 +        // On Trio's default c of 60, a 50% cut would need 160, which is the ceiling exactly.
 +        #expect(WhoopTargetCut.target(forCutPercent: 50, halfBasalTarget: 160) == 160)
 +        #expect(WhoopTargetCut.target(forCutPercent: 55, halfBasalTarget: 160) == nil)
@@ -5623,12 +5725,49 @@ index 000000000..90d01cc94
 +        #expect(abs(WhoopTargetCut.largestCut(halfBasalTarget: 120) - 75) < 0.001)
 +    }
 +
-+    @Test("The route says plainly when a preference stops it working")  func blockReasonNamesTheSetting() {
++    @Test("The route says plainly when a preference stops it working") func blockReasonNamesTheSetting() {
 +        #expect(WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: true, halfBasalTarget: 160) == nil)
 +        let off = WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: false, halfBasalTarget: 160)
 +        #expect(off?.contains("High temp target raises sensitivity") == true)
 +        let badHalfBasal = WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: true, halfBasalTarget: 100)
 +        #expect(badHalfBasal?.contains("Half basal") == true)
++    }
++}
++
++@Suite("Saying the gym is coming") struct WhoopPreGymTests {
++    private let started = Date(timeIntervalSince1970: 1_700_000_000)
++
++    @Test("It waits through the lead and the grace, then gives up") func givesUpWhenNothingHappens() {
++        #expect(WhoopPreGym.expiry(startedAt: started, now: started, workoutStarted: false) == nil)
++        // Still inside the hour it was asked to cover.
++        #expect(WhoopPreGym.expiry(startedAt: started, now: started + 59 * 60, workoutStarted: false) == nil)
++        // Past the hour but inside the grace, because sessions start late.
++        #expect(WhoopPreGym.expiry(startedAt: started, now: started + 85 * 60, workoutStarted: false) == nil)
++        // Past both, so insulin has been held back for a session that is not coming.
++        let reason = WhoopPreGym.expiry(startedAt: started, now: started + 91 * 60, workoutStarted: false)
++        #expect(reason?.contains("90 minutes") == true)
++    }
++
++    @Test("A session under way keeps it, however long ago it was asked for") func workoutKeepsIt() {
++        #expect(WhoopPreGym.expiry(startedAt: started, now: started + 91 * 60, workoutStarted: true) == nil)
++        #expect(WhoopPreGym.expiry(startedAt: started, now: started + 10 * 3600, workoutStarted: true) == nil)
++    }
++
++    @Test("The target's own duration outlasts the wait, so the two cannot disagree") func durationCoversTheWait() {
++        // If the app never wakes again, the temp target must expire no sooner than expiry would
++        // have cancelled it, and no later, or insulin keeps being held back unguarded.
++        #expect(WhoopPreGym.minutes == Decimal((WhoopPreGym.lead + WhoopPreGym.grace) / 60))
++        #expect(WhoopPreGym.minutes == 90)
++    }
++
++    @Test("An early target is still a WHOOP Gym target, so every Phase 1 guard covers it") func reusesTheGuardedPath() {
++        // The point of reusing the name is that the locks apply unchanged.
++        #expect(WhoopGymLock.reason(hasSimulatedPump: false, uploadsToNightscout: false) != nil)
++        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: true) != nil)
++        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: false) == nil)
++        #expect(WhoopGymLock.enactmentBlockReason(
++            gymRunning: true, hasSimulatedPump: false, uploadsToNightscout: false
++        ) != nil)
 +    }
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
