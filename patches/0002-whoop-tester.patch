@@ -248,10 +248,10 @@ index c62d647ad..86a528283 100644
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..675f11b67
+index 000000000..f6a4d8a45
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,2061 @@
+@@ -0,0 +1,2108 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -575,6 +575,53 @@ index 000000000..675f11b67
 +    /// The largest cut these settings can reach, for a screen that must not promise more.
 +    static func largestCut(halfBasalTarget: Double) -> Double {
 +        cutPercent(forTarget: maxTarget, halfBasalTarget: halfBasalTarget)
++    }
++}
++
++// MARK: - Choosing how to deliver the cut
++
++/// Which route a post-workout cut can take, and why it sometimes cannot take one at all.
++enum WhoopCutRoute: Equatable {
++    /// The percentage override, which is only correct where `WhoopInsulinScale.allowed` says so.
++    case percentage(Int)
++    /// A temp target, with the cut it will really deliver after Trio's own rounding.
++    case target(Decimal, delivers: Double)
++    /// Nothing can be done, in plain words.
++    case blocked(String)
++
++    /// Picks the route for a cut this size under these settings.
++    ///
++    /// The percentage keeps priority wherever it is allowed, so Sigmoid behaves exactly as before
++    /// and the evidence being gathered on it stays comparable. The temp target is only reached
++    /// where the percentage is refused, which in practice means Logarithmic, where until now the
++    /// cut simply did nothing.
++    static func route(cut: Int, mock: Bool, uploading: Bool, preferences: Preferences?) -> WhoopCutRoute {
++        guard cut > 0 else { return .blocked("No cut was learned for this session.") }
++        if WhoopInsulinScale.allowed(mock: mock, uploading: uploading, preferences: preferences) {
++            return .percentage(cut)
++        }
++        // The locks come first: without them the temp target would be the unguarded path the
++        // percentage route is not.
++        guard mock else { return .blocked("Insulin is unchanged. WHOOP only works with the Pump Simulator.") }
++        guard !uploading else {
++            return .blocked("Insulin is unchanged. Turn off Nightscout upload first, so a real Trio cannot pick this up.")
++        }
++        guard let preferences else { return .blocked("Settings could not be read, so insulin is unchanged.") }
++        let halfBasal = Double(truncating: preferences.halfBasalExerciseTarget as NSNumber)
++        if let reason = WhoopTargetCut.blockReason(
++            highTemptargetRaisesSensitivity: preferences.highTemptargetRaisesSensitivity,
++            halfBasalTarget: halfBasal
++        ) {
++            return .blocked(reason)
++        }
++        guard let target = WhoopTargetCut.target(forCutPercent: cut, halfBasalTarget: halfBasal) else {
++            let most = Int(WhoopTargetCut.largestCut(halfBasalTarget: halfBasal).rounded())
++            return .blocked("A \(cut)% cut needs a target these settings cannot reach. The most they allow is \(most)%.")
++        }
++        return .target(
++            Decimal(target),
++            delivers: WhoopTargetCut.cutPercent(forTarget: target, halfBasalTarget: halfBasal)
++        )
 +    }
 +}
 +
@@ -2374,10 +2421,10 @@ index e9d10682f..7cd57f073 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 000000000..f6cff8491
+index 000000000..06556d140
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1414 @@
+@@ -0,0 +1,1470 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2479,14 +2526,14 @@ index 000000000..f6cff8491
 +        }
 +    }
 +
-+    func start(minutes: Decimal = Self.minutes, authorized: () -> Bool) async throws {
++    func start(minutes: Decimal = Self.minutes, target: Decimal = Self.target, authorized: () -> Bool) async throws {
 +        if let other = try await running() { throw Failure.otherTargetRunning(other.name) }
 +        guard authorized() else { throw Failure.locked }
 +        let row = try await resolver.resolve(TempTargetsStorage.self)!.storeTempTarget(tempTarget: TempTarget(
 +            name: Self.name,
 +            createdAt: Date(),
-+            targetTop: Self.target,
-+            targetBottom: Self.target,
++            targetTop: target,
++            targetBottom: target,
 +            duration: minutes,
 +            enteredBy: TempTarget.local,
 +            reason: TempTarget.custom,
@@ -2610,7 +2657,15 @@ index 000000000..f6cff8491
 +    var algorithmLock: String? {
 +        guard let preferences = resolver.resolve(SettingsManager.self)?.preferences else { return nil }
 +        guard !WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: preferences) else { return nil }
-+        return "Insulin is unchanged because Dynamic ISF is set to its logarithmic curve, where a cut would raise insulin instead of lowering it. In Settings, under Algorithm, either turn Dynamic ISF off or switch it to Sigmoid."
++        // The percentage is refused here, but a temp target is not, so say which of those is true
++        // rather than telling him the cut does nothing when it now would.
++        switch WhoopCutRoute.route(cut: max(1, learner.cut), mock: true, uploading: false, preferences: preferences) {
++        case .percentage,
++             .target:
++            return nil
++        case let .blocked(reason):
++            return "Insulin is unchanged because Dynamic ISF is set to its logarithmic curve, where a percentage cut would raise insulin instead of lowering it. A higher target would work instead, but \(reason.prefix(1).lowercased() + reason.dropFirst())"
++        }
 +    }
 +
 +    private enum Key {
@@ -2939,11 +2994,59 @@ index 000000000..f6cff8491
 +        let isRepeat = WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: priorEnds)
 +        let cut = WhoopCutPolicy.cut(from: learner.cut, label: label, isRepeatInCluster: isRepeat)
 +        guard cut > 0 else { return }
-+        save(WhoopInsulinScale(
-+            percent: WhoopInsulinScale.highest - cut,
-+            workoutEnd: end,
-+            reason: WhoopCutPolicy.reason(label: label, isRepeatInCluster: isRepeat, cut: cut)
-+        ))
++        let reason = WhoopCutPolicy.reason(label: label, isRepeatInCluster: isRepeat, cut: cut)
++        // insulinLock passing above already established the simulated pump and uploads being off.
++        switch WhoopCutRoute.route(
++            cut: cut,
++            mock: true,
++            uploading: false,
++            preferences: resolver.resolve(SettingsManager.self)?.preferences
++        ) {
++        case let .percentage(percent):
++            save(WhoopInsulinScale(percent: WhoopInsulinScale.highest - percent, workoutEnd: end, reason: reason))
++        case let .target(target, delivers):
++            startCutTarget(target: target, delivers: delivers, reason: reason)
++        case let .blocked(why):
++            note = why
++            recordDelivery(WhoopDeliveryReceipt(action: "cut", stage: .blocked, detail: why))
++        }
++    }
++
++    /// Delivers the cut as a temp target, for the modes where a percentage would raise insulin.
++    ///
++    /// Learning still rides on the percentage path: `learnIfDue` watches a saved `WhoopInsulinScale`
++    /// and there is none here, so a cut delivered this way teaches the learner nothing yet. Phase 3
++    /// collects its evidence on Sigmoid, where the percentage is used, so this does not hold that
++    /// up, but it does mean the Logarithmic route cannot improve itself until learning is extended.
++    private func startCutTarget(target: Decimal, delivers: Double, reason: String) {
++        let mgdl = Double(truncating: target as NSNumber)
++        let detail = "\(reason) Target \(target.formatted()) mg/dL, about \(Int(delivers.rounded()))% less insulin."
++        recordDelivery(WhoopDeliveryReceipt(action: "cut_target", stage: .requested, targetMGDL: mgdl, detail: detail))
++        Task { @MainActor in
++            do {
++                guard try await self.gym.running() == nil else {
++                    self.note = "A temp target was already running, so the WHOOP cut was not applied."
++                    self.recordDelivery(WhoopDeliveryReceipt(
++                        action: "cut_target", stage: .blocked, targetMGDL: mgdl,
++                        detail: "Another temp target was already running."
++                    ))
++                    return
++                }
++                try await self.gym.start(
++                    minutes: Decimal(WhoopInsulinScale.hours * 60),
++                    target: target
++                ) { self.insulinLock == nil }
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "cut_target", stage: .enacted, targetMGDL: mgdl, detail: detail
++                ))
++            } catch {
++                self.note = error.localizedDescription
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "cut_target", stage: .failed, targetMGDL: mgdl, detail: error.localizedDescription
++                ))
++            }
++            self.refresh()
++        }
 +    }
 +
 +    private var pendingSessionLabel: WhoopActivityLabel?
@@ -4518,10 +4621,10 @@ index f73465e32..74416f961 100644
          }
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 000000000..a2700539e
+index 000000000..60cd34d75
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,1248 @@
+@@ -0,0 +1,1326 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -5768,6 +5871,84 @@ index 000000000..a2700539e
 +        #expect(WhoopGymLock.enactmentBlockReason(
 +            gymRunning: true, hasSimulatedPump: false, uploadsToNightscout: false
 +        ) != nil)
++    }
++}
++
++@Suite("Choosing how to deliver the cut") struct WhoopCutRouteTests {
++    private func prefs(sigmoid: Bool, newFormula: Bool = true, raises: Bool = true, halfBasal: Decimal = 160) -> Preferences {
++        var p = Preferences()
++        p.useNewFormula = newFormula
++        p.sigmoid = sigmoid
++        p.highTemptargetRaisesSensitivity = raises
++        p.halfBasalExerciseTarget = halfBasal
++        return p
++    }
++
++    @Test("Sigmoid still takes the percentage, so Phase 3's evidence stays comparable") func sigmoidUnchanged() {
++        let route = WhoopCutRoute.route(cut: 20, mock: true, uploading: false, preferences: prefs(sigmoid: true))
++        #expect(route == .percentage(20))
++    }
++
++    @Test("Logarithmic, which used to do nothing at all, now gets a target") func logarithmicGetsATarget() throws {
++        let route = WhoopCutRoute.route(cut: 30, mock: true, uploading: false, preferences: prefs(sigmoid: false))
++        guard case let .target(target, delivers) = route else {
++            Issue.record("expected a target, got \(route)")
++            return
++        }
++        #expect(target == 126)
++        #expect(abs(delivers - 30) < 0.001)
++    }
++
++    @Test("Every lock refuses both routes, so the target is not an unguarded way in") func locksRefuseBoth() {
++        // A real pump, under either dynamic ISF mode.
++        for sigmoid in [true, false] {
++            let real = WhoopCutRoute.route(cut: 20, mock: false, uploading: false, preferences: prefs(sigmoid: sigmoid))
++            #expect(real == .blocked("Insulin is unchanged. WHOOP only works with the Pump Simulator."))
++            let uploading = WhoopCutRoute.route(cut: 20, mock: true, uploading: true, preferences: prefs(sigmoid: sigmoid))
++            if case let .blocked(reason) = uploading { #expect(reason.contains("Nightscout")) } else {
++                Issue.record("uploading should block, got \(uploading)")
++            }
++        }
++        // No settings at all.
++        if case .blocked = WhoopCutRoute.route(cut: 20, mock: true, uploading: false, preferences: nil) {} else {
++            Issue.record("missing preferences should block")
++        }
++    }
++
++    @Test("It says plainly when the preference or the settings cannot deliver") func explainsWhatItCannotDo() {
++        let off = WhoopCutRoute.route(
++            cut: 20, mock: true, uploading: false,
++            preferences: prefs(sigmoid: false, raises: false)
++        )
++        if case let .blocked(reason) = off { #expect(reason.contains("High temp target raises sensitivity")) } else {
++            Issue.record("the preference being off should block, got \(off)")
++        }
++        // A cut too big for these settings names the most they allow rather than silently shrinking.
++        let tooBig = WhoopCutRoute.route(cut: 60, mock: true, uploading: false, preferences: prefs(sigmoid: false))
++        if case let .blocked(reason) = tooBig { #expect(reason.contains("50%")) } else {
++            Issue.record("an unreachable cut should block, got \(tooBig)")
++        }
++        // Nothing learned means nothing to do, by either route.
++        if case .blocked = WhoopCutRoute.route(cut: 0, mock: true, uploading: false, preferences: prefs(sigmoid: true)) {} else {
++            Issue.record("a zero cut should do nothing")
++        }
++    }
++
++    @Test("A target route never raises insulin, which is the invariant that matters") func neverRaisesInsulin() {
++        // Whatever the settings, a chosen target is above the normal target, so the sensitivity
++        // ratio is below 1 and insulin can only go down.
++        for halfBasal in [Decimal(120), 140, 160, 200] {
++            for cut in [5, 10, 20, 30, 40] {
++                let route = WhoopCutRoute.route(
++                    cut: cut, mock: true, uploading: false,
++                    preferences: prefs(sigmoid: false, halfBasal: halfBasal)
++                )
++                guard case let .target(target, delivers) = route else { continue }
++                #expect(target > Decimal(WhoopTargetCut.normalTarget), "halfBasal \(halfBasal) cut \(cut)")
++                #expect(delivers > 0, "halfBasal \(halfBasal) cut \(cut) delivers \(delivers)")
++                #expect(target <= Decimal(WhoopTargetCut.maxTarget))
++            }
++        }
 +    }
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
