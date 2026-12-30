@@ -1,0 +1,442 @@
+diff --git a/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
+new file mode 100644
+index 0000000..9b8ffca
+--- /dev/null
++++ b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
+@@ -0,0 +1,275 @@
++import Foundation
++
++// MARK: - B2 Barcode Normalization & Portion Arithmetic
++
++/// Preserves leading zeros and normalizes equivalent UPC-A (12-digit) and EAN-13 (0-prefixed 13-digit) codes.
++enum MarkEBarcode {
++    static func normalize(_ raw: String) -> String? {
++        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber) else {
++            return nil
++        }
++        switch trimmed.count {
++        case 8, 13, 14:
++            return trimmed
++        case 12:
++            // Canonicalize UPC-A as leading-zero EAN-13 so equivalent grocery codes resolve identically.
++            return "0" + trimmed
++        default:
++            return nil
++        }
++    }
++
++    static func areEquivalent(_ lhs: String, _ rhs: String) -> Bool {
++        guard let a = normalize(lhs), let b = normalize(rhs) else { return false }
++        return a == b
++    }
++}
++
++enum MarkENutrientBasis: String, Codable, Equatable {
++    case perServing
++    case perPackage
++    case per100g
++}
++
++struct MarkENutrients: Codable, Equatable {
++    /// `nil` means unknown or missing on the label — never coerced to zero.
++    var carbsGrams: Decimal?
++    var fatGrams: Decimal?
++    var proteinGrams: Decimal?
++
++    func scaled(by multiplier: Decimal) -> MarkENutrients {
++        guard multiplier >= 0 else { return self }
++        return MarkENutrients(
++            carbsGrams: carbsGrams.map { $0 * multiplier },
++            fatGrams: fatGrams.map { $0 * multiplier },
++            proteinGrams: proteinGrams.map { $0 * multiplier }
++        )
++    }
++
++    func displayRounded(_ value: Decimal?) -> String {
++        guard let value else { return "" }
++        var source = value
++        var rounded = Decimal()
++        NSDecimalRound(&rounded, &source, 1, .plain)
++        return NSDecimalNumber(decimal: rounded).stringValue
++    }
++}
++
++enum MarkEPortionChoice: Equatable {
++    case half
++    case one
++    case oneAndHalf
++    case two
++    case entirePackage
++    case custom(Decimal)
++
++    func multiplier(servingsPerContainer: Decimal?) -> Decimal? {
++        switch self {
++        case .half: return Decimal(string: "0.5")!
++        case .one: return 1
++        case .oneAndHalf: return Decimal(string: "1.5")!
++        case .two: return 2
++        case .entirePackage:
++            guard let total = servingsPerContainer, total > 0 else { return nil }
++            return total
++        case let .custom(value):
++            return value >= 0 ? value : nil
++        }
++    }
++}
++
++/// Shared editable draft for barcode, label, and photo flows. Always starts at 1 serving on a fresh scan.
++struct MarkEMealDraft: Equatable {
++    let requestID: UUID
++    let sourceLabel: String
++    let basis: MarkENutrientBasis
++    let servingSizeText: String?
++    let servingsPerContainer: Decimal?
++    /// Exact original label/estimate values — never overwritten by portion changes.
++    let baseNutrients: MarkENutrients
++    var selectedMultiplier: Decimal = 1
++    var gramsEatenForPer100g: Decimal?
++    var editedByUser: Bool = false
++
++    init(
++        requestID: UUID = UUID(),
++        sourceLabel: String,
++        basis: MarkENutrientBasis = .perServing,
++        servingSizeText: String? = nil,
++        servingsPerContainer: Decimal? = nil,
++        baseNutrients: MarkENutrients
++    ) {
++        self.requestID = requestID
++        self.sourceLabel = sourceLabel
++        self.basis = basis
++        self.servingSizeText = servingSizeText
++        self.servingsPerContainer = servingsPerContainer
++        self.baseNutrients = baseNutrients
++        selectedMultiplier = 1
++    }
++
++    mutating func select(_ choice: MarkEPortionChoice) -> Bool {
++        guard basis != .per100g, let multiplier = choice.multiplier(servingsPerContainer: servingsPerContainer) else {
++            return false
++        }
++        selectedMultiplier = multiplier
++        return true
++    }
++
++    /// Computes scaled nutrients in one step from the original label values without rounding drift.
++    func computedNutrients() -> MarkENutrients? {
++        switch basis {
++        case .perServing, .perPackage:
++            return baseNutrients.scaled(by: selectedMultiplier)
++        case .per100g:
++            guard let grams = gramsEatenForPer100g, grams >= 0 else { return nil }
++            return baseNutrients.scaled(by: grams / Decimal(100))
++        }
++    }
++
++    /// Enforces B1 parity: when `useFPUconversion` is false, fat/protein stay preview-only and never reach CarbsStorage.
++    func storagePayload(useFPUconversion: Bool) -> (carbs: Decimal, fat: Decimal, protein: Decimal, fpuID: String?)? {
++        guard let values = computedNutrients() else { return nil }
++        let carbs = max(0, values.carbsGrams ?? 0)
++        guard useFPUconversion else {
++            return carbs > 0 ? (carbs: carbs, fat: 0, protein: 0, fpuID: nil) : nil
++        }
++        let fat = max(0, values.fatGrams ?? 0)
++        let protein = max(0, values.proteinGrams ?? 0)
++        guard carbs > 0 || fat > 0 || protein > 0 else { return nil }
++        return (carbs: carbs, fat: fat, protein: protein, fpuID: (fat > 0 || protein > 0) ? UUID().uuidString : nil)
++    }
++
++    /// Rejects late async responses whose request ID does not match or after Evan manually edited values.
++    func acceptsAsyncUpdate(from responseRequestID: UUID) -> Bool {
++        !editedByUser && responseRequestID == requestID
++    }
++}
++
++// MARK: - B3 Verified Local Nutrition Label Store
++
++struct MarkEVerifiedLabel: Codable, Equatable, Identifiable {
++    let canonicalBarcode: String
++    var productName: String?
++    var servingSizeText: String?
++    var servingsPerContainer: Decimal?
++    var perServing: MarkENutrients
++    var updatedAt: Date
++
++    var id: String { canonicalBarcode }
++}
++
++/// Persists only verified per-serving label data (never meal portions or photos), excluded from backups.
++struct MarkEVerifiedLabelStore: Sendable {
++    static let defaultFileName = "mark-e-verified-labels.json"
++    static var defaultFileURL: URL {
++        URL.applicationSupportDirectory.appendingPathComponent(defaultFileName)
++    }
++
++    let fileURL: URL
++
++    func loadAll() throws -> [String: MarkEVerifiedLabel] {
++        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [:] }
++        let data = try Data(contentsOf: fileURL)
++        return try JSONDecoder().decode([String: MarkEVerifiedLabel].self, from: data)
++    }
++
++    func lookup(barcode raw: String) throws -> MarkEVerifiedLabel? {
++        guard let key = MarkEBarcode.normalize(raw) else { return nil }
++        return try loadAll()[key]
++    }
++
++    func save(_ label: MarkEVerifiedLabel) throws {
++        guard let key = MarkEBarcode.normalize(label.canonicalBarcode) else {
++            throw CocoaError(.fileWriteInvalidFileName)
++        }
++        var current = (try? loadAll()) ?? [:]
++        current[key] = MarkEVerifiedLabel(
++            canonicalBarcode: key,
++            productName: label.productName,
++            servingSizeText: label.servingSizeText,
++            servingsPerContainer: label.servingsPerContainer,
++            perServing: label.perServing,
++            updatedAt: label.updatedAt
++        )
++        try writeProtected(current)
++    }
++
++    func forget(barcode raw: String) throws {
++        guard let key = MarkEBarcode.normalize(raw) else { return }
++        var current = try loadAll()
++        current.removeValue(forKey: key)
++        if current.isEmpty {
++            if FileManager.default.fileExists(atPath: fileURL.path) {
++                try FileManager.default.removeItem(at: fileURL)
++            }
++        } else {
++            try writeProtected(current)
++        }
++    }
++
++    func isExcludedFromBackup() throws -> Bool {
++        var fresh = fileURL
++        fresh.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
++        return try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
++    }
++
++    private func writeProtected(_ records: [String: MarkEVerifiedLabel]) throws {
++        let encoded = try JSONEncoder().encode(records)
++        let dir = fileURL.deletingLastPathComponent()
++        let fm = FileManager.default
++        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
++        let tempURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
++        defer { try? fm.removeItem(at: tempURL) }
++        #if os(iOS)
++            try encoded.write(to: tempURL, options: [.atomic, .completeFileProtection])
++        #else
++            try encoded.write(to: tempURL, options: [.atomic])
++        #endif
++        var values = URLResourceValues()
++        values.isExcludedFromBackup = true
++        var mutableTemp = tempURL
++        try mutableTemp.setResourceValues(values)
++        if fm.fileExists(atPath: fileURL.path) {
++            _ = try fm.replaceItemAt(fileURL, withItemAt: tempURL)
++        } else {
++            try fm.moveItem(at: tempURL, to: fileURL)
++        }
++        if (try? isExcludedFromBackup()) != true {
++            var mutableTarget = fileURL
++            try mutableTarget.setResourceValues(values)
++        }
++    }
++}
++
++// MARK: - P2 Single-Clarification Photo Uncertainty Policy
++
++struct MarkEPhotoAlternative: Equatable {
++    let label: String
++    let nutrients: MarkENutrients
++}
++
++enum MarkEPhotoClarifier {
++    static let meaningfulSpreadGrams: Decimal = 10
++
++    /// Returns at most one short question when plausible portion options differ meaningfully; otherwise `nil`.
++    static func singleQuestion(
++        questionText: String,
++        alternatives: [MarkEPhotoAlternative]
++    ) -> String? {
++        guard alternatives.count >= 2 else { return nil }
++        let carbsSpread = spread(alternatives.compactMap(\.nutrients.carbsGrams))
++        let fatSpread = spread(alternatives.compactMap(\.nutrients.fatGrams))
++        let proteinSpread = spread(alternatives.compactMap(\.nutrients.proteinGrams))
++        guard max(carbsSpread, max(fatSpread, proteinSpread)) >= meaningfulSpreadGrams else {
++            return nil
++        }
++        return questionText
++    }
++
++    private static func spread(_ values: [Decimal]) -> Decimal {
++        guard let low = values.min(), let high = values.max() else { return 0 }
++        return high - low
++    }
++}
+diff --git a/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
+new file mode 100644
+index 0000000..6dbda5e
+--- /dev/null
++++ b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
+@@ -0,0 +1,155 @@
++import Foundation
++import Testing
++@testable import Trio
++
++@Suite("B2/B3/P2 meal draft, barcode, label store, and clarifier") struct MarkEMealDraftTests {
++    private func isExcludedFromBackup(_ store: MarkEVerifiedLabelStore) throws -> Bool {
++        #if os(iOS)
++            return try store.isExcludedFromBackup()
++        #else
++            if try store.isExcludedFromBackup() { return true }
++            return getxattr(store.fileURL.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0) > 0
++        #endif
++    }
++
++    @Test func barcodeNormalizationPreservesLeadingZerosAndMatchesUPCToEAN() {
++        #expect(MarkEBarcode.normalize("012345678905") == "0012345678905")
++        #expect(MarkEBarcode.areEquivalent("012345678905", "0012345678905"))
++        #expect(MarkEBarcode.normalize("12345670") == "12345670")
++        #expect(MarkEBarcode.normalize("") == nil)
++        #expect(MarkEBarcode.normalize("01234-56789") == nil)
++        #expect(MarkEBarcode.normalize("12345") == nil)
++    }
++
++    @Test func twoServingExampleScalesOnceAndResetsToOneServing() throws {
++        var draft = MarkEMealDraft(
++            sourceLabel: "Package",
++            basis: .perServing,
++            servingSizeText: "1 bar (40 g)",
++            servingsPerContainer: 2,
++            baseNutrients: MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4)
++        )
++        // Always starts at 1 serving.
++        #expect(draft.computedNutrients() == MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4))
++        let halfOK = draft.select(.half)
++        #expect(halfOK)
++        #expect(draft.computedNutrients() == MarkENutrients(carbsGrams: 10, fatGrams: 3, proteinGrams: 2))
++        let wholeOK = draft.select(.entirePackage)
++        #expect(wholeOK)
++        #expect(draft.computedNutrients() == MarkENutrients(carbsGrams: 40, fatGrams: 12, proteinGrams: 8))
++
++        // Repeat scan always resets to 1 serving.
++        let repeatScan = MarkEMealDraft(
++            sourceLabel: "Package",
++            basis: .perServing,
++            servingSizeText: "1 bar (40 g)",
++            servingsPerContainer: 2,
++            baseNutrients: MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4)
++        )
++        #expect(repeatScan.selectedMultiplier == 1)
++        #expect(repeatScan.computedNutrients() == MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4))
++
++        // Unknown servings per container disables entirePackage cleanly.
++        var partial = MarkEMealDraft(
++            sourceLabel: "Partial",
++            basis: .perServing,
++            servingSizeText: "1 cup",
++            servingsPerContainer: nil,
++            baseNutrients: MarkENutrients(carbsGrams: 18, fatGrams: nil, proteinGrams: 5)
++        )
++        let partialWholeOK = partial.select(.entirePackage)
++        #expect(!partialWholeOK)
++        #expect(partial.computedNutrients()?.fatGrams == nil)
++
++        // Per-100g requires explicit grams eaten.
++        var per100 = MarkEMealDraft(
++            sourceLabel: "DB",
++            basis: .per100g,
++            baseNutrients: MarkENutrients(carbsGrams: 50, fatGrams: 10, proteinGrams: 8)
++        )
++        #expect(per100.computedNutrients() == nil)
++        per100.gramsEatenForPer100g = 40
++        #expect(per100.computedNutrients() == MarkENutrients(carbsGrams: 20, fatGrams: 4, proteinGrams: Decimal(string: "3.2")))
++    }
++
++    @Test func conversionOffPayloadAndAsyncRequestGuard() throws {
++        var draft = MarkEMealDraft(
++            sourceLabel: "Scan",
++            baseNutrients: MarkENutrients(carbsGrams: 25, fatGrams: 14, proteinGrams: 9)
++        )
++        let off = try #require(draft.storagePayload(useFPUconversion: false))
++        #expect(off.carbs == 25 && off.fat == 0 && off.protein == 0 && off.fpuID == nil)
++
++        let on = try #require(draft.storagePayload(useFPUconversion: true))
++        #expect(on.carbs == 25 && on.fat == 14 && on.protein == 9 && on.fpuID != nil)
++
++        // Zero carbs + fat/protein saves nothing when conversion is off.
++        let fatOnly = MarkEMealDraft(
++            sourceLabel: "Cheese",
++            baseNutrients: MarkENutrients(carbsGrams: 0, fatGrams: 12, proteinGrams: 10)
++        )
++        #expect(fatOnly.storagePayload(useFPUconversion: false) == nil)
++        #expect(fatOnly.storagePayload(useFPUconversion: true) != nil)
++
++        // Stale async response or post-edit response is rejected.
++        let req = draft.requestID
++        #expect(draft.acceptsAsyncUpdate(from: req))
++        #expect(!draft.acceptsAsyncUpdate(from: UUID()))
++        draft.editedByUser = true
++        #expect(!draft.acceptsAsyncUpdate(from: req))
++    }
++
++    @Test func verifiedLabelStoreSurvivesOfflineRestartAndBackupExclusion() throws {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("marke-labels-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: dir) }
++
++        let url = dir.appendingPathComponent("mark-e-verified-labels.json")
++        let store = MarkEVerifiedLabelStore(fileURL: url)
++        let now = Date(timeIntervalSince1970: 1_800_000_000)
++
++        let label = MarkEVerifiedLabel(
++            canonicalBarcode: "012345678905",
++            productName: "Granola bar",
++            servingSizeText: "1 bar",
++            servingsPerContainer: 2,
++            perServing: MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4),
++            updatedAt: now
++        )
++        try store.save(label)
++        #expect(try isExcludedFromBackup(store))
++
++        // Offline restart lookup via equivalent EAN-13 returns saved per-serving label.
++        let relaunched = MarkEVerifiedLabelStore(fileURL: url)
++        let found = try #require(try relaunched.lookup(barcode: "0012345678905"))
++        #expect(found.perServing == label.perServing)
++        #expect(found.servingsPerContainer == 2)
++
++        // Replacing with new package values updates cleanly.
++        var updated = label
++        updated.perServing = MarkENutrients(carbsGrams: 22, fatGrams: 5, proteinGrams: 5)
++        updated.updatedAt = now.addingTimeInterval(3600)
++        try relaunched.save(updated)
++        #expect(try relaunched.lookup(barcode: "012345678905")?.perServing.carbsGrams == 22)
++        #expect(try isExcludedFromBackup(relaunched))
++
++        // Forgetting removes the file when empty.
++        try relaunched.forget(barcode: "0012345678905")
++        #expect(try relaunched.lookup(barcode: "012345678905") == nil)
++        #expect(!FileManager.default.fileExists(atPath: url.path))
++    }
++
++    @Test func photoClarifierAsksAtMostOnceOnlyForMaterialSpread() {
++        let small = [
++            MarkEPhotoAlternative(label: "small", nutrients: MarkENutrients(carbsGrams: 28, fatGrams: 8, proteinGrams: 12)),
++            MarkEPhotoAlternative(label: "regular", nutrients: MarkENutrients(carbsGrams: 32, fatGrams: 9, proteinGrams: 13))
++        ]
++        #expect(MarkEPhotoClarifier.singleQuestion(questionText: "How many slices?", alternatives: small) == nil)
++
++        let large = [
++            MarkEPhotoAlternative(label: "1 slice", nutrients: MarkENutrients(carbsGrams: 26, fatGrams: 9, proteinGrams: 11)),
++            MarkEPhotoAlternative(label: "2 slices", nutrients: MarkENutrients(carbsGrams: 52, fatGrams: 18, proteinGrams: 22))
++        ]
++        #expect(MarkEPhotoClarifier.singleQuestion(questionText: "How many slices?", alternatives: large) == "How many slices?")
++    }
++}
