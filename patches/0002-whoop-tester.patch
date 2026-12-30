@@ -148,7 +148,7 @@ index 2b70fb57e..ec9ad1d94 100644
          return true
      }
 diff --git a/Trio/Sources/APS/OpenAPS/OpenAPS.swift b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
-index c62d647ad..9a7293233 100644
+index c62d647ad..86a528283 100644
 --- a/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 +++ b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 @@ -18,7 +18,31 @@ final class OpenAPS {
@@ -222,7 +222,7 @@ index c62d647ad..9a7293233 100644
              let isOverrideIndefinite = activeOverrides.first?.indefinite ?? true
              let disableSMBs = activeOverrides.first?.smbIsOff ?? false
              let overrideTargetBG = activeOverrides.first?.target?.decimalValue ?? 0
-@@ -406,13 +441,14 @@ final class OpenAPS {
+@@ -406,13 +441,21 @@ final class OpenAPS {
                  past2hoursAverage: currentTDD > 0 ? averageTDDLastTwoHours : 0,
                  date: Date(),
                  overridePercentage: overridePercentage,
@@ -234,17 +234,24 @@ index c62d647ad..9a7293233 100644
                  smbIsOff: disableSMBs,
                  advancedSettings: activeOverrides.first?.advancedSettings ?? false,
 -                isfAndCr: activeOverrides.first?.isfAndCr ?? false,
-+                // WHOOP alone scales basal and corrections together, like a percentage override.
-+                isfAndCr: useWhoop && !isOverrideActive ? true : activeOverrides.first?.isfAndCr ?? false,
++                // WHOOP scales basal and corrections together, like a percentage override. See
++                // `scalesIsfAndCr`: reading the override's flag alone used to hold WHOOP's cut to
++                // basal only whenever NoSMB was on, which is most of the time.
++                isfAndCr: WhoopInsulinScale.scalesIsfAndCr(
++                    whoopActive: useWhoop,
++                    overrideActive: isOverrideActive,
++                    userPercentage: userPercentage,
++                    overrideIsfAndCr: activeOverrides.first?.isfAndCr ?? false
++                ),
                  isf: activeOverrides.first?.isf ?? false,
                  cr: activeOverrides.first?.cr ?? false,
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..00418a0da
+index 000000000..db43d2ff3
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,1779 @@
+@@ -0,0 +1,1963 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -401,6 +408,139 @@ index 000000000..00418a0da
 +    var id: String { rawValue }
 +}
 +
++// MARK: - How much of the learned cut a session earns
++
++/// Replaying Evan's own WHOOP export against his Nightscout glucose on 2026-12-30, over 309
++/// time-of-day matched pairs, found the large post-workout low risk comes from clustered sessions
++/// rather than from every session. Taken on their own, walks showed +7.4 points with a confidence
++/// interval straddling zero, strength showed +21.1 and barely cleared it, and the export held no
++/// running or cycling at all. So a blanket cut after every session is not supported by his data:
++/// lifting and repeat sessions earn the whole learned cut, isolated walks earn none, and anything
++/// unmeasured earns a reduced cut that the screen must label as untested.
++enum WhoopCutPolicy {
++    /// Sessions ending this close together count as one cluster.
++    static let clusterWindow: TimeInterval = 6 * 3600
++    /// Cardio and unlabelled sessions get this share, because nothing in his history measured them.
++    static let unvalidatedShare = 0.5
++
++    static func isRepeatInCluster(endingAt end: Date, priorEnds: [Date]) -> Bool {
++        priorEnds.contains { $0 < end && end.timeIntervalSince($0) <= clusterWindow }
++    }
++
++    /// The share of the learned cut this session earns, 0 to 1.
++    static func share(label: WhoopActivityLabel, isRepeatInCluster: Bool) -> Double {
++        switch label {
++        case .dismissed: return 0
++        case .lifting: return 1
++        // Clustering is where the evidence was strongest, so a repeat earns the cut whatever it was.
++        case .walk: return isRepeatInCluster ? 1 : 0
++        case .cardio,
++             .other,
++             .unknown: return isRepeatInCluster ? 1 : unvalidatedShare
++        }
++    }
++
++    /// True when the cut rests on no replay evidence, so the screen must not imply otherwise.
++    static func isUnvalidated(label: WhoopActivityLabel) -> Bool {
++        switch label {
++        case .cardio,
++             .other,
++             .unknown: return true
++        case .dismissed,
++             .lifting,
++             .walk: return false
++        }
++    }
++
++    static func cut(from learned: Int, label: WhoopActivityLabel, isRepeatInCluster: Bool) -> Int {
++        let scaled = Double(max(0, learned)) * share(label: label, isRepeatInCluster: isRepeatInCluster)
++        return Int(scaled.rounded())
++    }
++
++    /// Plain words for the WHOOP screen: what was done, and how sure it is.
++    static func reason(label: WhoopActivityLabel, isRepeatInCluster: Bool, cut: Int) -> String {
++        let fade = "Fading back to normal over \(Int(WhoopInsulinScale.hours)) hours."
++        guard cut > 0 else {
++            switch label {
++            case .dismissed:
++                return "No change, because you said this was not a workout."
++            case .walk:
++                return "No change after a walk on its own. In your own history, walks by themselves did not raise the chance of going low."
++            default:
++                return "No change, because the learned cut is currently zero."
++            }
++        }
++        if isRepeatInCluster {
++            return "Second session within \(Int(clusterWindow / 3600)) hours, which is where your own history showed the clearest risk of going low. Using the full cut. \(fade)"
++        }
++        if isUnvalidated(label: label) {
++            return "Using half the usual cut, and treating this as untested: your WHOOP history had no sessions of this kind to learn from. \(fade)"
++        }
++        return "After your workout. \(fade)"
++    }
++}
++
++// MARK: - The balanced trade
++
++/// Evan set this trade on 2026-12-30: a change to the cut counts only if it reduces lows and adds
++/// no more than about five points of time above 180 mg/dL. It lives here rather than in the W4
++/// harness because that harness scores forecast error (mean absolute error, missed lows) and has
++/// no measure of time above range at all, so it cannot answer this question.
++///
++/// Both shares are percentages, 0 to 100. `lowShare` is the share of post-workout windows that
++/// contained at least one low; `highShare` is the share of readings above 180 in those windows.
++/// This is a plain comparison, not a significance test: with few windows the difference can easily
++/// be chance, which is what `minimumWindows` guards against.
++enum WhoopBalancedGate {
++    /// The most time above 180 a change may add, in percentage points.
++    static let maxAddedHighPoints = 5.0
++    /// Below this many windows on each side, the comparison is not worth acting on.
++    static let minimumWindows = 20
++
++    struct Outcome: Equatable {
++        let windows: Int
++        let lowSharePercent: Double
++        let highSharePercent: Double
++    }
++
++    enum Verdict: Equatable {
++        case keep
++        case reject(String)
++
++        var isKeep: Bool { self == .keep }
++    }
++
++    static func verdict(
++        candidate: Outcome,
++        baseline: Outcome,
++        minimumWindows: Int = minimumWindows
++    ) -> Verdict {
++        let fewest = min(candidate.windows, baseline.windows)
++        guard fewest >= minimumWindows else {
++            return .reject("Not enough windows to judge yet: \(fewest) of \(minimumWindows).")
++        }
++        let lowsRemoved = baseline.lowSharePercent - candidate.lowSharePercent
++        guard lowsRemoved > 0 else {
++            return .reject("Did not reduce lows: \(share(candidate.lowSharePercent)) against \(share(baseline.lowSharePercent)).")
++        }
++        let added = candidate.highSharePercent - baseline.highSharePercent
++        guard added <= maxAddedHighPoints else {
++            return .reject(
++                "Added \(points(added)) above 180, over the \(points(maxAddedHighPoints)) limit, for \(points(lowsRemoved)) fewer lows."
++            )
++        }
++        return .keep
++    }
++
++    private static func share(_ value: Double) -> String {
++        String(format: "%.1f%%", value)
++    }
++
++    private static func points(_ value: Double) -> String {
++        String(format: "%.1f points", value)
++    }
++}
++
 +// MARK: - Gym target safety lock
 +
 +/// Why WHOOP may not change insulin right now, in plain words, or nil when it may.
@@ -448,6 +588,36 @@ index 000000000..00418a0da
 +
 +    static func combined(active: Bool, user: Decimal, whoop: Int) -> Decimal {
 +        (active ? user : 100) * Decimal(whoop) / 100
++    }
++
++    /// Whether the combined percentage should scale ISF and CR as well as basal.
++    ///
++    /// The two percentages are multiplied into one number, so one flag has to govern both. Evan's
++    /// most-used override is NoSMB, which leaves its own percentage at 100 and turns ISF and CR
++    /// scaling off. Reading that flag alone quietly reduced WHOOP's cut to basal only whenever
++    /// NoSMB was on. Where the user's own percentage is neutral, nothing of theirs rides on the
++    /// flag, so WHOOP's cut keeps scaling everything; where it is not, their setting governs and
++    /// `basalOnlyNote` says what that costs.
++    static func scalesIsfAndCr(
++        whoopActive: Bool,
++        overrideActive: Bool,
++        userPercentage: Decimal,
++        overrideIsfAndCr: Bool
++    ) -> Bool {
++        guard whoopActive else { return overrideActive ? overrideIsfAndCr : false }
++        guard overrideActive else { return true }
++        return userPercentage == 100 ? true : overrideIsfAndCr
++    }
++
++    /// Plain words for when the user's own override holds WHOOP's cut to basal only, else nil.
++    static func basalOnlyNote(
++        whoopActive: Bool,
++        overrideActive: Bool,
++        userPercentage: Decimal,
++        overrideIsfAndCr: Bool
++    ) -> String? {
++        guard whoopActive, overrideActive, !overrideIsfAndCr, userPercentage != 100 else { return nil }
++        return "Your own override is set not to scale ISF and carb ratio, so WHOOP's cut is reaching basal only. Corrections are unchanged."
 +    }
 +
 +    /// Re-checks pump, upload, and dynamic-ISF safety right before enacting a determination that WHOOP scaled.
@@ -512,12 +682,26 @@ index 000000000..00418a0da
 +
 +/// How much to cut after a workout, and what each workout taught.
 +/// Trio's exponential insulin model: how much of one unit has acted by a given minute.
-+enum WhoopInsulinCurve {
-+    static let peak = 75.0
++struct WhoopInsulinCurve {
 +    static let duration = 600.0
++    /// Trio's own default peak, for call sites with no settings to read.
++    static let defaultPeak = 75.0
++    /// oref's span across its curves: rapid-acting allows 50 to 120, ultra-rapid 35 to 100.
++    /// `tau` divides by `1 - 2 * peak / duration`, so a peak at or past half the duration would
++    /// blow up. Clamping keeps a stored setting that is absurd from producing a nonsense cut.
++    static let peakRange = 30.0 ... 120.0
 +
-+    private static let table: [Double] = {
-+        let tau = peak * (1 - peak / duration) / (1 - 2 * peak / duration)
++    let peak: Double
++    private let table: [Double]
++
++    /// Lyumjev peaks near 45 minutes, so assuming 75 put every estimate half an hour late.
++    init(peak: Double = defaultPeak) {
++        let duration = Self.duration
++        let safePeak = peak.isFinite
++            ? min(max(peak, Self.peakRange.lowerBound), Self.peakRange.upperBound)
++            : Self.defaultPeak
++        self.peak = safePeak
++        let tau = safePeak * (1 - safePeak / duration) / (1 - 2 * safePeak / duration)
 +        let a = 2 * tau / duration
 +        let scale = 1 / (1 - a + (1 + a) * exp(-duration / tau))
 +        let activity = { (m: Double) in (scale / (tau * tau)) * m * (1 - m / duration) * exp(-m / tau) }
@@ -527,15 +711,21 @@ index 000000000..00418a0da
 +            sum += (activity(Double(m)) + activity(Double(m - 1))) / 2
 +            out.append(sum)
 +        }
-+        return out
-+    }()
++        table = out
++    }
 +
 +    /// The share of one unit that has acted after this many minutes, 0 to 1.
-+    static func acted(afterMinutes minutes: Double) -> Double {
++    func acted(afterMinutes minutes: Double) -> Double {
 +        guard minutes > 0 else { return 0 }
-+        guard minutes < duration else { return table[table.count - 1] }
++        guard minutes < Self.duration else { return table[table.count - 1] }
 +        let i = Int(minutes)
 +        return table[i] + (table[i + 1] - table[i]) * (minutes - Double(i))
++    }
++
++    static let standard = WhoopInsulinCurve()
++
++    static func acted(afterMinutes minutes: Double) -> Double {
++        standard.acted(afterMinutes: minutes)
 +    }
 +}
 +
@@ -563,14 +753,15 @@ index 000000000..00418a0da
 +    static func neededCut(
 +        glucose: [(date: Date, value: Double)],
 +        doses: [(date: Date, units: Double)],
-+        sensitivity: Double
++        sensitivity: Double,
++        curve: WhoopInsulinCurve = .standard
 +    ) -> Double? {
 +        guard sensitivity > 0, !glucose.isEmpty, !doses.isEmpty else { return nil }
 +        var worst = 0.0
 +        for reading in glucose where reading.value < floor {
 +            let acted = doses.reduce(0.0) { total, dose in
 +                let minutes = reading.date.timeIntervalSince(dose.date) / 60
-+                return total + dose.units * WhoopInsulinCurve.acted(afterMinutes: minutes)
++                return total + dose.units * curve.acted(afterMinutes: minutes)
 +            }
 +            let lift = acted * sensitivity
 +            guard lift > 0.1 else { continue }
@@ -1447,7 +1638,7 @@ index 000000000..00418a0da
 +    private(set) var cachedTrainingExamples: [WhoopTrainingExample] = []
 +
 +    /// Records or updates a local automatic detection with a stable `localID` and reconciles against known workouts.
-+    @discardableResult  mutating func recordDetection(
++    @discardableResult mutating func recordDetection(
 +        localID: UUID = UUID(),
 +        start: Date,
 +        end: Date,
@@ -1504,7 +1695,7 @@ index 000000000..00418a0da
 +    }
 +
 +    /// Syncs a batch of WHOOP workouts (new arrivals, edits, deletions). Ignores stale revisions and never triggers dosing.
-+    @discardableResult  mutating func sync(workouts incoming: [WhoopWorkoutRecord]) -> Bool {
++    @discardableResult mutating func sync(workouts incoming: [WhoopWorkoutRecord]) -> Bool {
 +        var changed = false
 +        for workout in incoming {
 +            guard workout.deleted || workout.end > workout.start else { continue }
@@ -2085,10 +2276,10 @@ index e9d10682f..7cd57f073 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 000000000..395ffc023
+index 000000000..ca78e629f
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1325 @@
+@@ -0,0 +1,1342 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2626,17 +2817,29 @@ index 000000000..395ffc023
 +    /// Starts the cut after a workout. Called once heart rate has settled.
 +    private func workoutEnded(at end: Date, localID: UUID? = nil, startedAt: Date? = nil) {
 +        guard !isDemo else { return }
++        let detectedLabel = pendingSessionLabel
 +        if let localID, let startedAt, end > startedAt {
 +            var copy = sessionLedger
-+            copy.recordDetection(localID: localID, start: startedAt, end: end, label: pendingSessionLabel)
++            copy.recordDetection(localID: localID, start: startedAt, end: end, label: detectedLabel)
 +            pendingSessionLabel = nil
 +            save(copy)
 +        }
 +        guard insulinLock == nil else { return }
++        // What the session was, and whether it follows another, decides how much of the learned cut
++        // applies. His own replay found isolated walks carried no extra risk, so they get none.
++        let label = localID
++            .flatMap { id in sessionLedger.sessions.first { $0.localID == id }?.resolvedLabel }
++            ?? detectedLabel ?? .unknown
++        let priorEnds = sessionLedger.sessions
++            .filter { $0.localID != localID }
++            .compactMap(\.effectiveEnd)
++        let isRepeat = WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: priorEnds)
++        let cut = WhoopCutPolicy.cut(from: learner.cut, label: label, isRepeatInCluster: isRepeat)
++        guard cut > 0 else { return }
 +        save(WhoopInsulinScale(
-+            percent: WhoopInsulinScale.highest - learner.cut,
++            percent: WhoopInsulinScale.highest - cut,
 +            workoutEnd: end,
-+            reason: "After your workout. Fading back to normal over \(Int(WhoopInsulinScale.hours)) hours."
++            reason: WhoopCutPolicy.reason(label: label, isRepeatInCluster: isRepeat, cut: cut)
 +        ))
 +    }
 +
@@ -2655,10 +2858,15 @@ index 000000000..395ffc023
 +            return
 +        }
 +        let dosed = try await insulin(from: scale.workoutEnd, to: scale.end)
++        // Evan's insulin is Lyumjev, which peaks far earlier than Trio's 75-minute default, so the
++        // estimate has to use his own peak or it credits every dose with less action than it had.
++        let peak = resolver.resolve(SettingsManager.self)
++            .map { Double(truncating: $0.preferences.insulinPeakTime as NSNumber) }
 +        guard let needed = WhoopLearner.neededCut(
 +            glucose: readings.map { (date: $0.0, value: $0.1) },
 +            doses: dosed.doses,
-+            sensitivity: dosed.sensitivity
++            sensitivity: dosed.sensitivity,
++            curve: peak.map { WhoopInsulinCurve(peak: $0) } ?? .standard
 +        ) else {
 +            note = "Skipped learning because the insulin record for those hours was incomplete."
 +            return
@@ -4138,10 +4346,10 @@ index f73465e32..74416f961 100644
          }
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 000000000..e83840c6c
+index 000000000..81b84fac6
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,1140 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -4985,7 +5193,7 @@ index 000000000..e83840c6c
 +}
 +
 +@Suite("WHOOP Gym safety lock") struct WhoopGymLockTests {
-+    @Test("Insulin is locked without a simulated pump, or with Nightscout upload on")  func lockCoversBothCauses() {
++    @Test("Insulin is locked without a simulated pump, or with Nightscout upload on") func lockCoversBothCauses() {
 +        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: false) == nil)
 +        #expect(WhoopGymLock.reason(hasSimulatedPump: false, uploadsToNightscout: false) != nil)
 +        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: true) != nil)
@@ -4994,7 +5202,7 @@ index 000000000..e83840c6c
 +
 +    @Test(
 +        "A running Gym target is blocked at enactment once the pump or upload changes"
-+    )  func enactmentIsBlockedWhileTheTargetRuns() {
++    ) func enactmentIsBlockedWhileTheTargetRuns() {
 +        // Nothing of ours running: an ordinary Trio loop must never be blocked.
 +        #expect(WhoopGymLock.enactmentBlockReason(
 +            gymRunning: false,
@@ -5025,9 +5233,266 @@ index 000000000..e83840c6c
 +        #expect(uploadOn?.contains("Nightscout") == true)
 +    }
 +}
++
++@Suite("WHOOP insulin curve peak") struct WhoopInsulinCurvePeakTests {
++    @Test("The curve follows the user's insulin peak instead of Trio's default")  func curveFollowsThePeakSetting() {
++        let lyumjev = WhoopInsulinCurve(peak: 45)
++        let trioDefault = WhoopInsulinCurve(peak: WhoopInsulinCurve.defaultPeak)
++        #expect(lyumjev.peak == 45)
++        // A 45-minute peak is already past its peak at one hour, so more of the unit has acted.
++        #expect(lyumjev.acted(afterMinutes: 60) > trioDefault.acted(afterMinutes: 60))
++        // Both still deliver the same whole unit by the end of the duration.
++        #expect(abs(lyumjev.acted(afterMinutes: 900) - trioDefault.acted(afterMinutes: 900)) < 0.01)
++        // The static route still answers for screens and tests with no settings to read.
++        #expect(WhoopInsulinCurve.acted(afterMinutes: 60) == trioDefault.acted(afterMinutes: 60))
++    }
++
++    @Test("An absurd stored peak is clamped rather than fed into the tau maths")  func peakIsClamped() {
++        #expect(WhoopInsulinCurve(peak: 0).peak == WhoopInsulinCurve.peakRange.lowerBound)
++        #expect(WhoopInsulinCurve(peak: -20).peak == WhoopInsulinCurve.peakRange.lowerBound)
++        // 300 would make 1 - 2 * peak / duration zero and send tau to infinity.
++        #expect(WhoopInsulinCurve(peak: 300).peak == WhoopInsulinCurve.peakRange.upperBound)
++        #expect(WhoopInsulinCurve(peak: .nan).peak == WhoopInsulinCurve.defaultPeak)
++        #expect(WhoopInsulinCurve(peak: .infinity).peak == WhoopInsulinCurve.defaultPeak)
++        // Every clamped curve still produces a usable, rising table.
++        for peak in [0.0, -20, 300, Double.nan] {
++            let curve = WhoopInsulinCurve(peak: peak)
++            #expect(curve.acted(afterMinutes: 30) > 0)
++            #expect(curve.acted(afterMinutes: 120) > curve.acted(afterMinutes: 30))
++        }
++    }
++
++    @Test("A shorter peak needs a smaller cut, because each unit had acted more by the low")  func neededCutFollowsTheCurve() throws {
++        let start = Date(timeIntervalSince1970: 1_700_000_000)
++        let doses = [(date: start, units: 2.0)]
++        // 78 is only just under the 80 floor, so neither estimate reaches the 30% cap and the
++        // two can actually be compared.
++        let glucose = [(date: start.addingTimeInterval(60 * 60), value: 78.0)]
++        let withLyumjev = try #require(WhoopLearner.neededCut(
++            glucose: glucose,
++            doses: doses,
++            sensitivity: 50,
++            curve: WhoopInsulinCurve(peak: 45)
++        ))
++        let withDefault = try #require(WhoopLearner.neededCut(
++            glucose: glucose,
++            doses: doses,
++            sensitivity: 50,
++            curve: WhoopInsulinCurve(peak: WhoopInsulinCurve.defaultPeak)
++        ))
++        #expect(withLyumjev < withDefault)
++        #expect(withLyumjev > 0)
++    }
++}
++
++@Suite("WHOOP cut policy by session type") struct WhoopCutPolicyTests {
++    @Test("Lifting earns the whole cut, an isolated walk earns none")  func shareBySessionType() {
++        #expect(WhoopCutPolicy.share(label: .lifting, isRepeatInCluster: false) == 1)
++        #expect(WhoopCutPolicy.share(label: .walk, isRepeatInCluster: false) == 0)
++        #expect(WhoopCutPolicy.share(label: .dismissed, isRepeatInCluster: false) == 0)
++        // Nothing in the export measured cardio, so it is reduced rather than trusted or ignored.
++        for label in [WhoopActivityLabel.cardio, .other, .unknown] {
++            #expect(
++                WhoopCutPolicy.share(label: label, isRepeatInCluster: false)
++                    == WhoopCutPolicy.unvalidatedShare
++            )
++            #expect(WhoopCutPolicy.isUnvalidated(label: label))
++        }
++        #expect(!WhoopCutPolicy.isUnvalidated(label: .lifting))
++        #expect(!WhoopCutPolicy.isUnvalidated(label: .walk))
++    }
++
++    @Test("A second session inside the cluster window earns the whole cut whatever it was")  func clusteredSessionsEarnTheFullCut() {
++        for label in [WhoopActivityLabel.walk, .cardio, .other, .unknown, .lifting] {
++            #expect(WhoopCutPolicy.share(label: label, isRepeatInCluster: true) == 1)
++        }
++        // Saying it was not a workout still wins over everything.
++        #expect(WhoopCutPolicy.share(label: .dismissed, isRepeatInCluster: true) == 0)
++    }
++
++    @Test("Only a prior session inside the window counts as a cluster")  func clusterWindowBoundaries() {
++        let end = Date(timeIntervalSince1970: 1_700_000_000)
++        let window = WhoopCutPolicy.clusterWindow
++        #expect(WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: []) == false)
++        #expect(WhoopCutPolicy.isRepeatInCluster(
++            endingAt: end,
++            priorEnds: [end.addingTimeInterval(-window + 60)]
++        ))
++        #expect(WhoopCutPolicy.isRepeatInCluster(
++            endingAt: end,
++            priorEnds: [end.addingTimeInterval(-window - 60)]
++        ) == false)
++        // A session that has not finished yet is not a prior one.
++        #expect(WhoopCutPolicy.isRepeatInCluster(
++            endingAt: end,
++            priorEnds: [end.addingTimeInterval(600)]
++        ) == false)
++        #expect(WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: [end]) == false)
++    }
++
++    @Test("The applied cut scales the learned cut and never goes negative")  func cutScalesTheLearnedCut() {
++        #expect(WhoopCutPolicy.cut(from: 20, label: .lifting, isRepeatInCluster: false) == 20)
++        #expect(WhoopCutPolicy.cut(from: 20, label: .walk, isRepeatInCluster: false) == 0)
++        #expect(WhoopCutPolicy.cut(from: 20, label: .cardio, isRepeatInCluster: false) == 10)
++        #expect(WhoopCutPolicy.cut(from: 20, label: .walk, isRepeatInCluster: true) == 20)
++        #expect(WhoopCutPolicy.cut(from: 0, label: .lifting, isRepeatInCluster: false) == 0)
++        #expect(WhoopCutPolicy.cut(from: -5, label: .lifting, isRepeatInCluster: false) == 0)
++        // 15 halved rounds to 8, so an odd learned cut still produces a whole percentage.
++        #expect(WhoopCutPolicy.cut(from: 15, label: .unknown, isRepeatInCluster: false) == 8)
++    }
++
++    @Test("The screen is told when a cut is untested, and why a walk got none")  func reasonSpeaksPlainly() {
++        let untested = WhoopCutPolicy.reason(label: .cardio, isRepeatInCluster: false, cut: 10)
++        #expect(untested.contains("untested"))
++        let walk = WhoopCutPolicy.reason(label: .walk, isRepeatInCluster: false, cut: 0)
++        #expect(walk.contains("walk"))
++        #expect(walk.contains("No change"))
++        let cluster = WhoopCutPolicy.reason(label: .walk, isRepeatInCluster: true, cut: 20)
++        #expect(cluster.contains("Second session"))
++        #expect(cluster.contains("full cut"))
++        let dismissed = WhoopCutPolicy.reason(label: .dismissed, isRepeatInCluster: false, cut: 0)
++        #expect(dismissed.contains("not a workout"))
++        // Lifting is the plain case and must not claim anything about evidence.
++        let lifting = WhoopCutPolicy.reason(label: .lifting, isRepeatInCluster: false, cut: 20)
++        #expect(!lifting.contains("untested"))
++    }
++}
++
++@Suite("WHOOP balanced trade gate") struct WhoopBalancedGateTests {
++    private func outcome(_ windows: Int, low: Double, high: Double) -> WhoopBalancedGate.Outcome {
++        WhoopBalancedGate.Outcome(windows: windows, lowSharePercent: low, highSharePercent: high)
++    }
++
++    @Test("A change that removes lows for little extra high time is kept")  func keepsAFairTrade() {
++        let verdict = WhoopBalancedGate.verdict(
++            candidate: outcome(80, low: 20, high: 21),
++            baseline: outcome(80, low: 32, high: 17)
++        )
++        #expect(verdict.isKeep)
++        // Exactly at the limit still counts, since the limit is "no more than".
++        #expect(WhoopBalancedGate.verdict(
++            candidate: outcome(80, low: 20, high: 22),
++            baseline: outcome(80, low: 32, high: 17)
++        ).isKeep)
++    }
++
++    @Test("A change that buys fewer lows with too much high time is rejected")  func rejectsTooMuchHighTime() {
++        let verdict = WhoopBalancedGate.verdict(
++            candidate: outcome(80, low: 20, high: 23.5),
++            baseline: outcome(80, low: 32, high: 17)
++        )
++        #expect(!verdict.isKeep)
++        guard case let .reject(why) = verdict else { return }
++        #expect(why.contains("above 180"))
++        #expect(why.contains("6.5 points"))
++    }
++
++    @Test("A change that does not reduce lows is rejected however good it looks elsewhere")  func rejectsNoImprovementInLows() {
++        for candidateLow in [32.0, 40.0] {
++            let verdict = WhoopBalancedGate.verdict(
++                candidate: outcome(80, low: candidateLow, high: 10),
++                baseline: outcome(80, low: 32, high: 17)
++            )
++            #expect(!verdict.isKeep)
++            guard case let .reject(why) = verdict else { continue }
++            #expect(why.contains("Did not reduce lows"))
++        }
++    }
++
++    @Test("Too few windows on either side is not enough to judge")  func rejectsThinEvidence() {
++        let thin = WhoopBalancedGate.verdict(
++            candidate: outcome(19, low: 10, high: 17),
++            baseline: outcome(80, low: 32, high: 17)
++        )
++        #expect(!thin.isKeep)
++        guard case let .reject(why) = thin else { return }
++        #expect(why.contains("Not enough windows"))
++        // The same comparison passes once both sides have enough.
++        #expect(WhoopBalancedGate.verdict(
++            candidate: outcome(20, low: 10, high: 17),
++            baseline: outcome(20, low: 32, high: 17)
++        ).isKeep)
++    }
++}
++
++@Suite("WHOOP cut against the user's own override") struct WhoopOverrideInteractionTests {
++    @Test("A neutral override no longer holds the cut to basal only")  func neutralOverrideStillScalesEverything() {
++        // NoSMB: percentage left at 100, ISF and CR scaling off. This is Evan's usual override.
++        #expect(WhoopInsulinScale.scalesIsfAndCr(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 100,
++            overrideIsfAndCr: false
++        ))
++        #expect(WhoopInsulinScale.basalOnlyNote(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 100,
++            overrideIsfAndCr: false
++        ) == nil)
++    }
++
++    @Test("An override with its own percentage keeps its setting, and says what that costs")  func realOverrideKeepsItsSetting() {
++        #expect(!WhoopInsulinScale.scalesIsfAndCr(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 80,
++            overrideIsfAndCr: false
++        ))
++        let note = WhoopInsulinScale.basalOnlyNote(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 80,
++            overrideIsfAndCr: false
++        )
++        #expect(note?.contains("basal only") == true)
++        // An override that does scale ISF and CR needs no warning.
++        #expect(WhoopInsulinScale.scalesIsfAndCr(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 80,
++            overrideIsfAndCr: true
++        ))
++        #expect(WhoopInsulinScale.basalOnlyNote(
++            whoopActive: true,
++            overrideActive: true,
++            userPercentage: 80,
++            overrideIsfAndCr: true
++        ) == nil)
++    }
++
++    @Test("Without WHOOP nothing changes, and WHOOP alone scales everything")  func unchangedWithoutWhoop() {
++        for isfAndCr in [true, false] {
++            #expect(WhoopInsulinScale.scalesIsfAndCr(
++                whoopActive: false,
++                overrideActive: true,
++                userPercentage: 80,
++                overrideIsfAndCr: isfAndCr
++            ) == isfAndCr)
++        }
++        #expect(!WhoopInsulinScale.scalesIsfAndCr(
++            whoopActive: false,
++            overrideActive: false,
++            userPercentage: 100,
++            overrideIsfAndCr: true
++        ))
++        #expect(WhoopInsulinScale.scalesIsfAndCr(
++            whoopActive: true,
++            overrideActive: false,
++            userPercentage: 100,
++            overrideIsfAndCr: false
++        ))
++        #expect(WhoopInsulinScale.basalOnlyNote(
++            whoopActive: false,
++            overrideActive: true,
++            userPercentage: 80,
++            overrideIsfAndCr: false
++        ) == nil)
++    }
++}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 000000000..78a43cdf0
+index 000000000..ade711a87
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
 @@ -0,0 +1,915 @@
@@ -5294,7 +5759,7 @@ index 000000000..78a43cdf0
 +        #expect(WhoopGymTarget.lock(hasSimulatedPump: true, uploadsToNightscout: true) != nil)
 +    }
 +
-+    @Test("A running Gym target is blocked at enactment once the pump or upload changes")  func testGymEnactmentBlockReason() {
++    @Test("A running Gym target is blocked at enactment once the pump or upload changes") func testGymEnactmentBlockReason() {
 +        // Nothing running: ordinary Trio loops must be untouched.
 +        #expect(WhoopGymTarget.enactmentBlockReason(
 +            gymRunning: false,
@@ -5576,7 +6041,7 @@ index 000000000..78a43cdf0
 +        }
 +    }
 +
-+    @Test("BaseCarbsStorage generates delayed FPU rows when fat/protein > 0 even if useFPUconversion is false")  func testStorageIgnoresConversionOffFlagAndGatedDraftMatchesManual(
++    @Test("BaseCarbsStorage generates delayed FPU rows when fat/protein > 0 even if useFPUconversion is false") func testStorageIgnoresConversionOffFlagAndGatedDraftMatchesManual(
 +    ) async throws {
 +        let settings = resolver.resolve(SettingsManager.self)!
 +        settings.settings.useFPUconversion = false
