@@ -248,10 +248,10 @@ index c62d647ad..86a528283 100644
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 000000000..db43d2ff3
+index 000000000..b8a8666b2
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,1963 @@
+@@ -0,0 +1,2033 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -477,6 +477,76 @@ index 000000000..db43d2ff3
 +            return "Using half the usual cut, and treating this as untested: your WHOOP history had no sessions of this kind to learn from. \(fade)"
 +        }
 +        return "After your workout. \(fade)"
++    }
++}
++
++// MARK: - Expressing the cut as a temp target
++
++/// The percentage route cannot work in Evan's real setup. `WhoopInsulinScale.allowed` refuses it
++/// under Logarithmic dynamic ISF, which is Trio's default and what he actually runs, because an
++/// override below 100% there divides sensitivity and *raises* insulin.
++///
++/// A high temp target has no such problem. `DetermineBasal.calculateSensitivityRatio` applies
++/// `ratio = c / (c + target - 100)`, with `c = halfBasalExerciseTarget - 100`, whenever a temp
++/// target above 100 is set and `highTemptargetRaisesSensitivity` is on. That branch sets the ratio
++/// outright and skips autosens, and the dynamic-ISF adjustment below it only touches targets below
++/// 100, so the same target produces the same reduction in every dynamic ISF mode.
++///
++/// Inverting that formula gives the target for a wanted cut:
++/// `target = 100 + c * (cut / (1 - cut))`.
++enum WhoopTargetCut {
++    static let normalTarget = 100.0
++    /// Trio rounds the ratio it derives to two decimals, so the cut lands on whole percents.
++    static let ratioScale = 100.0
++    /// Well inside anything clinically sensible; a bigger cut is refused rather than aimed for.
++    static let maxTarget = 160.0
++
++    /// Why the temp-target route cannot reduce insulin right now, in plain words, or nil.
++    static func blockReason(highTemptargetRaisesSensitivity: Bool, halfBasalTarget: Double) -> String? {
++        guard highTemptargetRaisesSensitivity else {
++            return "A higher target will not reduce insulin until \"High temp target raises sensitivity\" is on in Preferences."
++        }
++        guard halfBasalTarget > normalTarget else {
++            return "Half basal exercise target must be above \(Int(normalTarget)) for a higher target to reduce insulin."
++        }
++        return nil
++    }
++
++    /// The whole temp target that lands nearest this cut.
++    /// `nil` when there is nothing to do or the settings cannot reach it.
++    ///
++    /// Trio rounds the ratio it derives to two decimals, so whole targets map onto whole percents
++    /// unevenly: where `halfBasalExerciseTarget` is close to 100 the span `c` is small and one extra
++    /// mg/dL can move the cut several points. Rounding the target up therefore overshot badly on
++    /// those settings, asking for 5% and delivering 9%. So both neighbours are measured and the
++    /// nearer one wins, with ties going to the smaller cut.
++    static func target(forCutPercent cut: Int, halfBasalTarget: Double) -> Double? {
++        guard cut > 0, cut < 100, halfBasalTarget > normalTarget else { return nil }
++        let share = Double(cut) / 100
++        let exact = normalTarget + (halfBasalTarget - normalTarget) * share / (1 - share)
++        guard exact <= maxTarget else { return nil }
++        let wanted = Double(cut)
++        return [exact.rounded(.down), exact.rounded(.up)]
++            .filter { $0 > normalTarget && $0 <= maxTarget }
++            .min { a, b in
++                let da = abs(cutPercent(forTarget: a, halfBasalTarget: halfBasalTarget) - wanted)
++                let db = abs(cutPercent(forTarget: b, halfBasalTarget: halfBasalTarget) - wanted)
++                return da == db ? a < b : da < db
++            }
++    }
++
++    /// The cut a target actually produces, the way `calculateSensitivityRatio` will compute it.
++    /// This is what the screen must show, because rounding and the ceiling both move it.
++    static func cutPercent(forTarget target: Double, halfBasalTarget: Double) -> Double {
++        guard target > normalTarget, halfBasalTarget > normalTarget else { return 0 }
++        let c = halfBasalTarget - normalTarget
++        let ratio = (c / (c + target - normalTarget) * ratioScale).rounded() / ratioScale
++        return max(0, (1 - ratio) * 100)
++    }
++
++    /// The largest cut these settings can reach, for a screen that must not promise more.
++    static func largestCut(halfBasalTarget: Double) -> Double {
++        cutPercent(forTarget: maxTarget, halfBasalTarget: halfBasalTarget)
 +    }
 +}
 +
@@ -4346,10 +4416,10 @@ index f73465e32..74416f961 100644
          }
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 000000000..7363f1e4e
+index 000000000..90d01cc94
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,1140 @@
+@@ -0,0 +1,1211 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -5488,6 +5558,77 @@ index 000000000..7363f1e4e
 +            userPercentage: 80,
 +            overrideIsfAndCr: false
 +        ) == nil)
++    }
++}
++
++@Suite("WHOOP cut expressed as a temp target") struct WhoopTargetCutTests {
++    /// Mirrors DetermineBasal.calculateSensitivityRatio so the inversion is checked against the
++    /// formula the algorithm actually runs, not against a second copy of my own arithmetic.
++    private func orefRatio(target: Double, halfBasal: Double) -> Double {
++        let c = halfBasal - 100
++        return (c / (c + target - 100) * 100).rounded() / 100
++    }
++
++    @Test("The target it picks really does produce the cut, by oref's own formula")  func targetRoundTripsThroughOref() throws {
++        for halfBasal in [120.0, 140.0, 160.0, 180.0] {
++            for cut in [5, 10, 15, 20, 25, 30] {
++                guard let target = WhoopTargetCut.target(forCutPercent: cut, halfBasalTarget: halfBasal) else { continue }
++                let achieved = (1 - orefRatio(target: target, halfBasal: halfBasal)) * 100
++                // The figure reported to the screen must match what oref will actually do.
++                #expect(abs(WhoopTargetCut.cutPercent(forTarget: target, halfBasalTarget: halfBasal) - achieved) < 0.001)
++                // And no other whole target gets closer to the cut asked for. Testing the property
++                // rather than a tolerance, because how close is reachable depends on halfBasal.
++                let best = stride(from: 101.0, through: WhoopTargetCut.maxTarget, by: 1)
++                    .map { abs((1 - orefRatio(target: $0, halfBasal: halfBasal)) * 100 - Double(cut)) }
++                    .min() ?? 0
++                #expect(
++                    abs(achieved - Double(cut)) <= best + 0.001,
++                    "halfBasal \(halfBasal) cut \(cut): target \(target) gave \(achieved), best reachable was off by \(best)"
++                )
++            }
++        }
++    }
++
++    @Test("The documented example lands where Trio's default settings say it should")  func knownExample() throws {
++        // halfBasal 160 is Trio's default, so c is 60. A 30% cut needs 100 + 60 * 0.3/0.7 = 125.7.
++        let target = try #require(WhoopTargetCut.target(forCutPercent: 30, halfBasalTarget: 160))
++        #expect(target == 126)
++        #expect(abs(WhoopTargetCut.cutPercent(forTarget: 126, halfBasalTarget: 160) - 30) < 0.001)
++        // The existing WHOOP Gym target of 130 is a 33% cut on those settings.
++        #expect(abs(WhoopTargetCut.cutPercent(forTarget: 130, halfBasalTarget: 160) - 33) < 0.001)
++    }
++
++    @Test("Nothing to do, and settings that cannot deliver, both return no target")  func refusesWhatItCannotDo() {
++        #expect(WhoopTargetCut.target(forCutPercent: 0, halfBasalTarget: 160) == nil)
++        #expect(WhoopTargetCut.target(forCutPercent: -5, halfBasalTarget: 160) == nil)
++        #expect(WhoopTargetCut.target(forCutPercent: 100, halfBasalTarget: 160) == nil)
++        // c would be zero or negative, so the formula cannot reduce insulin at all.
++        #expect(WhoopTargetCut.target(forCutPercent: 20, halfBasalTarget: 100) == nil)
++        #expect(WhoopTargetCut.target(forCutPercent: 20, halfBasalTarget: 80) == nil)
++        #expect(WhoopTargetCut.cutPercent(forTarget: 130, halfBasalTarget: 100) == 0)
++        // A target at or below normal reduces nothing.
++        #expect(WhoopTargetCut.cutPercent(forTarget: 100, halfBasalTarget: 160) == 0)
++        #expect(WhoopTargetCut.cutPercent(forTarget: 90, halfBasalTarget: 160) == 0)
++    }
++
++    @Test("A cut needing a target above the ceiling is refused, not silently shrunk")  func respectsTheCeiling() {
++        // On Trio's default c of 60, a 50% cut would need 160, which is the ceiling exactly.
++        #expect(WhoopTargetCut.target(forCutPercent: 50, halfBasalTarget: 160) == 160)
++        #expect(WhoopTargetCut.target(forCutPercent: 55, halfBasalTarget: 160) == nil)
++        // A large half basal setting makes even a modest cut unreachable.
++        #expect(WhoopTargetCut.target(forCutPercent: 30, halfBasalTarget: 300) == nil)
++        // The screen can ask what the most these settings can do is.
++        #expect(abs(WhoopTargetCut.largestCut(halfBasalTarget: 160) - 50) < 0.001)
++        // A smaller half basal span reaches much further: c is 20, so 160 gives a ratio of 0.25.
++        #expect(abs(WhoopTargetCut.largestCut(halfBasalTarget: 120) - 75) < 0.001)
++    }
++
++    @Test("The route says plainly when a preference stops it working")  func blockReasonNamesTheSetting() {
++        #expect(WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: true, halfBasalTarget: 160) == nil)
++        let off = WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: false, halfBasalTarget: 160)
++        #expect(off?.contains("High temp target raises sensitivity") == true)
++        let badHalfBasal = WhoopTargetCut.blockReason(highTemptargetRaisesSensitivity: true, halfBasalTarget: 100)
++        #expect(badHalfBasal?.contains("Half basal") == true)
 +    }
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift

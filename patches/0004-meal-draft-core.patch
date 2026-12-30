@@ -418,7 +418,7 @@ index 000000000..d48225ae3
 +}
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
 new file mode 100644
-index 000000000..06a3e9406
+index 000000000..e1a75bf0a
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
 @@ -0,0 +1,249 @@
@@ -623,7 +623,7 @@ index 000000000..06a3e9406
 +}
 +
 +@Suite("Fibre and net carbs") struct MarkEFiberTests {
-+    @Test("Net carbs take the fibre off, and a missing fibre figure never reads as none")  func netCarbs() {
++    @Test("Net carbs take the fibre off, and a missing fibre figure never reads as none") func netCarbs() {
 +        #expect(MarkENutrients(carbsGrams: 30, fiberGrams: 8).netCarbsGrams == 22)
 +        // No fibre on the label is unknown, not zero, so the carbs stand unchanged.
 +        #expect(MarkENutrients(carbsGrams: 30).netCarbsGrams == 30)
@@ -635,7 +635,7 @@ index 000000000..06a3e9406
 +        #expect(MarkENutrients(carbsGrams: 5, fiberGrams: 9).netCarbsGrams == 0)
 +    }
 +
-+    @Test("Scaling a portion scales the fibre with everything else")  func fiberScales() {
++    @Test("Scaling a portion scales the fibre with everything else") func fiberScales() {
 +        let doubled = MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4, fiberGrams: 3)
 +            .scaled(by: 2)
 +        #expect(doubled == MarkENutrients(carbsGrams: 40, fatGrams: 12, proteinGrams: 8, fiberGrams: 6))
@@ -644,7 +644,7 @@ index 000000000..06a3e9406
 +        #expect(MarkENutrients(carbsGrams: 20).scaled(by: 2).fiberGrams == nil)
 +    }
 +
-+    @Test("The label reader takes fibre from its own line, not from the carb or sub-fibre rows")  func parsesDietaryFiber() {
++    @Test("The label reader takes fibre from its own line, not from the carb or sub-fibre rows") func parsesDietaryFiber() {
 +        let label = """
 +        Serving Size 1 cup
 +        Total Carbohydrate 41g
@@ -661,7 +661,7 @@ index 000000000..06a3e9406
 +        #expect(parsed.nutrients.netCarbsGrams == 31)
 +    }
 +
-+    @Test("A label with no fibre row leaves fibre unknown")  func noFiberRow() {
++    @Test("A label with no fibre row leaves fibre unknown") func noFiberRow() {
 +        let parsed = MarkELabelTextParser.parse("""
 +        Total Carbohydrate 25g
 +        Protein 3g
