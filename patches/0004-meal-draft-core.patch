@@ -1,9 +1,9 @@
 diff --git a/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
 new file mode 100644
-index 0000000..ed36678
+index 000000000..d48225ae3
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,412 @@
 +import Foundation
 +
 +// MARK: - B2 Barcode Normalization & Portion Arithmetic
@@ -16,7 +16,9 @@ index 0000000..ed36678
 +            return nil
 +        }
 +        switch trimmed.count {
-+        case 8, 13, 14:
++        case 8,
++             13,
++             14:
 +            return trimmed
 +        case 12:
 +            // Canonicalize UPC-A as leading-zero EAN-13 so equivalent grocery codes resolve identically.
@@ -43,13 +45,26 @@ index 0000000..ed36678
 +    var carbsGrams: Decimal?
 +    var fatGrams: Decimal?
 +    var proteinGrams: Decimal?
++    /// Declared last so every existing memberwise call still compiles.
++    var fiberGrams: Decimal?
++
++    /// Carbs with the fibre taken off, which is what Evan has been working out by hand.
++    ///
++    /// `nil` when carbs are unknown, and equal to carbs when the label gave no fibre, so a missing
++    /// fibre figure can never read as "no fibre" and quietly lower the carbs that get dosed for.
++    var netCarbsGrams: Decimal? {
++        guard let carbsGrams else { return nil }
++        guard let fiberGrams, fiberGrams > 0 else { return carbsGrams }
++        return max(0, carbsGrams - fiberGrams)
++    }
 +
 +    func scaled(by multiplier: Decimal) -> MarkENutrients {
 +        guard multiplier >= 0 else { return self }
 +        return MarkENutrients(
 +            carbsGrams: carbsGrams.map { $0 * multiplier },
 +            fatGrams: fatGrams.map { $0 * multiplier },
-+            proteinGrams: proteinGrams.map { $0 * multiplier }
++            proteinGrams: proteinGrams.map { $0 * multiplier },
++            fiberGrams: fiberGrams.map { $0 * multiplier }
 +        )
 +    }
 +
@@ -126,7 +141,8 @@ index 0000000..ed36678
 +    /// Computes scaled nutrients in one step from the original label values without rounding drift.
 +    func computedNutrients() -> MarkENutrients? {
 +        switch basis {
-+        case .perServing, .perPackage:
++        case .perPackage,
++             .perServing:
 +            return baseNutrients.scaled(by: selectedMultiplier)
 +        case .per100g:
 +            guard let grams = gramsEatenForPer100g, grams >= 0 else { return nil }
@@ -300,14 +316,17 @@ index 0000000..ed36678
 +            .filter { !$0.isEmpty }
 +        let joinedLower = lines.joined(separator: " ").lowercased()
 +
-+        let hasDualHeader = (joinedLower.contains("per serving") &&
-+            (joinedLower.contains("per container") || joinedLower.contains("per package") || joinedLower.contains("per 100")))
++        let hasDualHeader = (
++            joinedLower.contains("per serving") &&
++                (joinedLower.contains("per container") || joinedLower.contains("per package") || joinedLower.contains("per 100"))
++        )
 +
 +        var servingSize: String?
 +        var servingsPerContainer: Decimal?
 +        var carbs: Decimal?
 +        var fat: Decimal?
 +        var protein: Decimal?
++        var fiber: Decimal?
 +        var multipleColumns = hasDualHeader
 +        var uncertain = Set<String>()
 +
@@ -328,17 +347,28 @@ index 0000000..ed36678
 +
 +            if lower.contains("total carb"), !lower.contains("fiber"), !lower.contains("sugar") {
 +                let parsed = extractGramAmounts(from: line)
-+                if parsed.count > 1 { multipleColumns = true; uncertain.insert("carbs") }
++                if parsed.count > 1 { multipleColumns = true
++                    uncertain.insert("carbs") }
 +                if carbs == nil, let first = parsed.first { carbs = first }
 +            } else if lower.contains("total fat"), !lower.contains("saturated"), !lower.contains("trans"),
 +                      !lower.contains("polyunsaturated"), !lower.contains("monounsaturated")
 +            {
 +                let parsed = extractGramAmounts(from: line)
-+                if parsed.count > 1 { multipleColumns = true; uncertain.insert("fat") }
++                if parsed.count > 1 { multipleColumns = true
++                    uncertain.insert("fat") }
 +                if fat == nil, let first = parsed.first { fat = first }
++            } else if lower.contains("dietary fiber") || lower.contains("dietary fibre") ||
++                lower.hasPrefix("fiber") || lower.hasPrefix("fibre")
++            {
++                // Soluble and insoluble are sub-lines of dietary fibre and would double-count.
++                let parsed = extractGramAmounts(from: line)
++                if parsed.count > 1 { multipleColumns = true
++                    uncertain.insert("fiber") }
++                if fiber == nil, let first = parsed.first { fiber = first }
 +            } else if lower.hasPrefix("protein") || lower.contains(" protein ") {
 +                let parsed = extractGramAmounts(from: line)
-+                if parsed.count > 1 { multipleColumns = true; uncertain.insert("protein") }
++                if parsed.count > 1 { multipleColumns = true
++                    uncertain.insert("protein") }
 +                if protein == nil, let first = parsed.first { protein = first }
 +            }
 +        }
@@ -354,7 +384,7 @@ index 0000000..ed36678
 +        return MarkEParsedLabel(
 +            servingSizeText: servingSize,
 +            servingsPerContainer: servingsPerContainer,
-+            nutrients: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein),
++            nutrients: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein, fiberGrams: fiber),
 +            hasMultipleColumns: multipleColumns,
 +            uncertainFields: uncertain
 +        )
@@ -388,10 +418,10 @@ index 0000000..ed36678
 +}
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
 new file mode 100644
-index 0000000..d94ca9c
+index 000000000..06a3e9406
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,249 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -565,7 +595,14 @@ index 0000000..d94ca9c
 +        #expect(!parsed.hasMultipleColumns)
 +        #expect(parsed.servingSizeText == "1 bar (40g)")
 +        #expect(parsed.servingsPerContainer == 2)
-+        #expect(parsed.nutrients == MarkENutrients(carbsGrams: 20, fatGrams: Decimal(string: "6.5"), proteinGrams: 4))
++        #expect(parsed.nutrients == MarkENutrients(
++            carbsGrams: 20,
++            fatGrams: Decimal(string: "6.5"),
++            proteinGrams: 4,
++            fiberGrams: 3
++        ))
++        // Evan takes the full fibre off by hand, so the draft works it out for him.
++        #expect(parsed.nutrients.netCarbsGrams == 17)
 +        #expect(parsed.uncertainFields.isEmpty)
 +
 +        let dualColumn = """
@@ -582,5 +619,55 @@ index 0000000..d94ca9c
 +        #expect(dual.uncertainFields.contains("protein"))
 +        // Always takes the first (per-serving) column as starting suggestion, flagged uncertain.
 +        #expect(dual.nutrients.carbsGrams == 20)
++    }
++}
++
++@Suite("Fibre and net carbs") struct MarkEFiberTests {
++    @Test("Net carbs take the fibre off, and a missing fibre figure never reads as none")  func netCarbs() {
++        #expect(MarkENutrients(carbsGrams: 30, fiberGrams: 8).netCarbsGrams == 22)
++        // No fibre on the label is unknown, not zero, so the carbs stand unchanged.
++        #expect(MarkENutrients(carbsGrams: 30).netCarbsGrams == 30)
++        #expect(MarkENutrients(carbsGrams: 30, fiberGrams: 0).netCarbsGrams == 30)
++        // Unknown carbs stay unknown rather than becoming a number.
++        #expect(MarkENutrients(fiberGrams: 8).netCarbsGrams == nil)
++        #expect(MarkENutrients().netCarbsGrams == nil)
++        // A label claiming more fibre than carbs must not produce a negative dose.
++        #expect(MarkENutrients(carbsGrams: 5, fiberGrams: 9).netCarbsGrams == 0)
++    }
++
++    @Test("Scaling a portion scales the fibre with everything else")  func fiberScales() {
++        let doubled = MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4, fiberGrams: 3)
++            .scaled(by: 2)
++        #expect(doubled == MarkENutrients(carbsGrams: 40, fatGrams: 12, proteinGrams: 8, fiberGrams: 6))
++        #expect(doubled.netCarbsGrams == 34)
++        // An unknown fibre stays unknown through scaling.
++        #expect(MarkENutrients(carbsGrams: 20).scaled(by: 2).fiberGrams == nil)
++    }
++
++    @Test("The label reader takes fibre from its own line, not from the carb or sub-fibre rows")  func parsesDietaryFiber() {
++        let label = """
++        Serving Size 1 cup
++        Total Carbohydrate 41g
++          Dietary Fiber 10g
++            Soluble Fiber 4g
++            Insoluble Fiber 6g
++          Total Sugars 12g
++        Protein 5g
++        """
++        let parsed = MarkELabelTextParser.parse(label)
++        #expect(parsed.nutrients.carbsGrams == 41)
++        // Soluble and insoluble are sub-rows of the 10 g and must not be added on top.
++        #expect(parsed.nutrients.fiberGrams == 10)
++        #expect(parsed.nutrients.netCarbsGrams == 31)
++    }
++
++    @Test("A label with no fibre row leaves fibre unknown")  func noFiberRow() {
++        let parsed = MarkELabelTextParser.parse("""
++        Total Carbohydrate 25g
++        Protein 3g
++        """)
++        #expect(parsed.nutrients.carbsGrams == 25)
++        #expect(parsed.nutrients.fiberGrams == nil)
++        #expect(parsed.nutrients.netCarbsGrams == 25)
 +    }
 +}
