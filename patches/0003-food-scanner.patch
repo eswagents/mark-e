@@ -1,0 +1,623 @@
+diff --git a/Trio/Resources/Info.plist b/Trio/Resources/Info.plist
+index 8019da5f76c34f7f1fb94837e3884c6e97969f7a..ea63e733ac19f1ef03e30d4a9a7e21919362bcfb 100644
+--- a/Trio/Resources/Info.plist
++++ b/Trio/Resources/Info.plist
+@@ -82,7 +82,7 @@
+ 	<key>NSCalendarsUsageDescription</key>
+ 	<string>Calendar is used to create new glucose events.</string>
+ 	<key>NSCameraUsageDescription</key>
+-	<string>Camera is used to scan the code on your Dexcom sensor packaging.</string>
++	<string>Camera is used to scan food barcodes and the code on your Dexcom sensor packaging.</string>
+ 	<key>NSContactsUsageDescription</key>
+ 	<string>Contact is used to create a Apple Watch complication</string>
+ 	<key>NSFaceIDUsageDescription</key>
+diff --git a/Trio/Resources/InfoPlist.xcstrings b/Trio/Resources/InfoPlist.xcstrings
+index 256ea131f0a2af830f67990a47659d3d66c27070..8f58b51ccb8006fbf2567f864cd19e6ad62824b5 100644
+--- a/Trio/Resources/InfoPlist.xcstrings
++++ b/Trio/Resources/InfoPlist.xcstrings
+@@ -1136,7 +1136,7 @@
+         "en" : {
+           "stringUnit" : {
+             "state" : "new",
+-            "value" : "Camera is used to scan the code on your Dexcom sensor packaging."
++            "value" : "Camera is used to scan food barcodes and the code on your Dexcom sensor packaging."
+           }
+         },
+         "es" : {
+diff --git a/Trio/Sources/Modules/FoodScan/FoodLookup.swift b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20f089272f
+--- /dev/null
++++ b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
+@@ -0,0 +1,152 @@
++import Foundation
++
++/// A packaged food from Open Food Facts.
++struct ScannedFood: Equatable {
++    /// Fat and protein are nil when the database does not know them, which is not the same as 0 g.
++    struct Macros: Equatable {
++        var carbs: Decimal
++        var fat: Decimal?
++        var protein: Decimal?
++
++        /// What goes into the meal, because the meal fields only show whole grams.
++        var wholeGrams: Macros { map { $0.rounded(toPlaces: 0) } }
++
++        fileprivate func map(_ change: (Decimal) -> Decimal) -> Macros {
++            Macros(carbs: change(carbs), fat: fat.map(change), protein: protein.map(change))
++        }
++    }
++
++    let name: String
++    /// Per 100 g, or per 100 ml for drinks.
++    let per100: Macros
++    let serving: Decimal?
++    /// "g" or "ml"
++    let unit: String
++
++    /// One decimal, like a label. The database cuts off its per 100 g numbers, so 2.5 g would otherwise come back as 2.4999 g.
++    func macros(for amount: Decimal) -> Macros {
++        per100.map { ($0 * amount / 100).rounded(toPlaces: 1) }
++    }
++}
++
++enum FoodLookup {
++    enum Failure: LocalizedError, Equatable {
++        case badBarcode
++        case notFound
++        case noNutrition(String)
++        case impossible(String)
++        case unreachable
++
++        var errorDescription: String? {
++            switch self {
++            case .badBarcode:
++                return String(localized: "That barcode number isn't valid. Check the digits.")
++            case .notFound:
++                return String(localized: "This food isn't in the database. Enter it from the label.")
++            case let .noNutrition(name):
++                return String(localized: "\(name) is in the database, but its carbs are missing. Enter it from the label.")
++            case let .impossible(name):
++                return String(localized: "The database numbers for \(name) can't be right. Enter it from the label.")
++            case .unreachable:
++                return String(localized: "Couldn't reach the food database. Check your connection and try again.")
++            }
++        }
++    }
++
++    static func food(barcode: String) async throws -> ScannedFood {
++        let codes = codes(for: barcode)
++        guard !codes.isEmpty else { throw Failure.badBarcode }
++
++        for code in codes {
++            do {
++                return try await fetch(code)
++            } catch Failure.notFound {
++                continue
++            }
++        }
++        throw Failure.notFound
++    }
++
++    private static func fetch(_ code: String) async throws -> ScannedFood {
++        let fields = "product_name,brands,serving_quantity,serving_quantity_unit,nutriments"
++        guard let url = URL(string: "https://world.openfoodfacts.org/api/v2/product/\(code).json?fields=\(fields)") else {
++            throw Failure.badBarcode
++        }
++        var request = URLRequest(url: url, timeoutInterval: 15)
++        // replaces the default, which would tell the site which app this is
++        request.setValue("BarcodeFoodLookup/1.0", forHTTPHeaderField: "User-Agent")
++
++        guard let (data, response) = try? await URLSession.shared.data(for: request),
++              let status = (response as? HTTPURLResponse)?.statusCode
++        else { throw Failure.unreachable }
++
++        if status == 404 { throw Failure.notFound }
++        guard status == 200 else { throw Failure.unreachable }
++        return try parse(data)
++    }
++
++    static func parse(_ data: Data) throws -> ScannedFood {
++        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.unreachable }
++        guard let product = root["product"] as? [String: Any] else { throw Failure.notFound }
++
++        let name = [product["product_name"], product["brands"]]
++            .compactMap { $0 as? String }
++            .first { !$0.isEmpty } ?? String(localized: "This food")
++
++        let nutriments = product["nutriments"] as? [String: Any] ?? [:]
++        let fat = number(nutriments["fat_100g"])
++        let protein = number(nutriments["proteins_100g"])
++        guard let carbs = number(nutriments["carbohydrates_100g"]) else { throw Failure.noNutrition(name) }
++
++        // anyone can edit the database; 105 leaves room for rounding on the label
++        let macros = [carbs, fat ?? 0, protein ?? 0]
++        guard macros.allSatisfy({ $0 >= 0 }), macros.reduce(0, +) <= 105 else { throw Failure.impossible(name) }
++
++        return ScannedFood(
++            name: name,
++            per100: .init(carbs: carbs, fat: fat, protein: protein),
++            serving: number(product["serving_quantity"]).flatMap { $0 > 0 ? $0 : nil },
++            unit: product["serving_quantity_unit"] as? String == "ml" ? "ml" : "g"
++        )
++    }
++
++    /// Open Food Facts sends some numbers as text.
++    private static func number(_ value: Any?) -> Decimal? {
++        switch value {
++        case let value as NSNumber: return value.decimalValue
++        case let value as String: return Decimal(string: value, locale: Locale(identifier: "en_US_POSIX"))
++        default: return nil
++        }
++    }
++
++    /// The numbers to look up for a barcode, best first. Empty when the check digit says it was misread or mistyped.
++    static func codes(for barcode: String) -> [String] {
++        if let full = expandedUPCE(barcode), hasValidCheckDigit(full) { return [full, barcode] }
++        return hasValidCheckDigit(barcode) ? [barcode] : []
++    }
++
++    private static func digits(_ code: String) -> [Int]? {
++        let digits = code.compactMap { $0.isASCII ? $0.wholeNumberValue : nil }
++        return digits.count == code.count ? digits : nil
++    }
++
++    private static func hasValidCheckDigit(_ code: String) -> Bool {
++        guard [8, 12, 13, 14].contains(code.count), let digits = digits(code) else { return false }
++        let sum = digits.reversed().enumerated().reduce(0) { $0 + $1.element * ($1.offset.isMultiple(of: 2) ? 1 : 3) }
++        return sum.isMultiple(of: 10)
++    }
++
++    /// Cans and small packs carry UPC-E, a UPC-A with its zeros squeezed out. The sixth digit says where they go.
++    private static func expandedUPCE(_ code: String) -> String? {
++        guard code.count == 8, let digits = digits(code), digits[0] <= 1 else { return nil }
++        let body = digits[1 ... 6].map(String.init)
++        let middle: String
++        switch digits[6] {
++        case 0 ... 2: middle = body[0] + body[1] + body[5] + "0000" + body[2] + body[3] + body[4]
++        case 3: middle = body[0] + body[1] + body[2] + "00000" + body[3] + body[4]
++        case 4: middle = body[0] + body[1] + body[2] + body[3] + "00000" + body[4]
++        default: middle = body[0 ... 4].joined() + "0000" + body[5]
++        }
++        return "\(digits[0])\(middle)\(digits[7])"
++    }
++}
+diff --git a/Trio/Sources/Modules/FoodScan/FoodScanView.swift b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced68cb7606
+--- /dev/null
++++ b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
+@@ -0,0 +1,321 @@
++import AVFoundation
++import CoreData
++import SwiftUI
++import VisionKit
++
++/// Scans a food barcode, asks how much was eaten, and adds the macros to the meal being entered.
++struct FoodScanView: View {
++    @Bindable var state: Treatments.StateModel
++
++    @Environment(\.colorScheme) private var colorScheme
++    @Environment(\.dismiss) private var dismiss
++    @Environment(\.managedObjectContext) private var moc
++    @Environment(AppState.self) private var appState
++
++    private enum Phase: Equatable {
++        case scanning
++        case loading
++        case failed(String)
++        case found(ScannedFood)
++    }
++
++    @State private var phase = Phase.scanning
++    @State private var barcode: String?
++    @State private var typedBarcode = ""
++    @State private var cameraAllowed: Bool?
++    @State private var amount: Decimal = 0
++    @State private var saveAsPreset = false
++
++    private var amountFormatter: NumberFormatter {
++        let formatter = NumberFormatter()
++        formatter.numberStyle = .decimal
++        formatter.maximumFractionDigits = 1
++        return formatter
++    }
++
++    var body: some View {
++        NavigationStack {
++            VStack(spacing: 0) {
++                if phase == .scanning, cameraAllowed == true, FoodBarcodeCamera.isAvailable {
++                    FoodBarcodeCamera { barcode = $0 }
++                        .frame(height: 280)
++                        .accessibilityLabel(Text("Camera. Point it at a food barcode."))
++                }
++                Form {
++                    switch phase {
++                    case .scanning:
++                        cameraHelp
++                        typedBarcodeSection
++                    case .loading:
++                        HStack {
++                            ProgressView()
++                            Text("Looking up food")
++                        }.listRowBackground(Color.chart)
++                    case let .failed(message):
++                        Section {
++                            Text(message)
++                        }.listRowBackground(Color.chart)
++                    case let .found(food):
++                        foundSections(food)
++                    }
++                }
++                .scrollContentBackground(.hidden)
++                .listSectionSpacing(.compact)
++                .contentMargins(.top, 8, for: .scrollContent)
++            }
++            .background(appState.trioBackgroundColor(for: colorScheme).ignoresSafeArea())
++            .navigationTitle("Scan Food")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .topBarLeading) {
++                    Button("Close") { dismiss() }
++                }
++                if barcode != nil {
++                    ToolbarItem(placement: .topBarTrailing) {
++                        Button("Scan Again", action: scanAgain)
++                    }
++                }
++            }
++            .task { cameraAllowed = await AVCaptureDevice.requestAccess(for: .video) }
++            .task(id: barcode) { await lookUp() }
++        }
++    }
++
++    // MARK: - Finding the food
++
++    private func lookUp() async {
++        guard let barcode else { return }
++        phase = .loading
++        do {
++            let food = try await FoodLookup.food(barcode: barcode)
++            guard !Task.isCancelled else { return }
++            phase = .found(food)
++        } catch {
++            guard !Task.isCancelled else { return }
++            phase = .failed(error.localizedDescription)
++        }
++    }
++
++    private func scanAgain() {
++        barcode = nil
++        typedBarcode = ""
++        amount = 0
++        saveAsPreset = false
++        phase = .scanning
++    }
++
++    @ViewBuilder private var cameraHelp: some View {
++        if cameraAllowed == false {
++            Section {
++                Text("Camera access is off. Turn it on in Settings, or type the barcode below.")
++                Button("Open Settings") {
++                    if let url = URL(string: UIApplication.openSettingsURLString) {
++                        UIApplication.shared.open(url)
++                    }
++                }
++            }.listRowBackground(Color.chart)
++        } else if cameraAllowed == true, !FoodBarcodeCamera.isAvailable {
++            Section {
++                Text("The camera can't scan right now. Type the barcode below.")
++            }.listRowBackground(Color.chart)
++        }
++    }
++
++    private var typedBarcodeSection: some View {
++        Section(header: Text("Or type the barcode")) {
++            HStack {
++                TextField("Numbers under the barcode", text: $typedBarcode)
++                    .keyboardType(.numberPad)
++                Button("Look Up") { barcode = typedBarcode.filter { !$0.isWhitespace } }
++                    .buttonStyle(.borderless)
++                    .disabled(typedBarcode.isEmpty)
++            }
++        }.listRowBackground(Color.chart)
++    }
++
++    // MARK: - Checking and adding it
++
++    @ViewBuilder private func foundSections(_ food: ScannedFood) -> some View {
++        Section {
++            Text(food.name).font(.headline)
++            if let serving = food.serving {
++                macroRow(Text("Per serving, \(serving.formatted()) \(food.unit)"), food.macros(for: serving))
++            }
++            macroRow(Text("Per 100 \(food.unit)"), food.macros(for: 100))
++        } footer: {
++            Text("Anyone can edit this database. Check these numbers against the label.")
++        }.listRowBackground(Color.chart)
++
++        Section(header: Text("How much did you eat?")) {
++            HStack {
++                Text("Amount")
++                Spacer()
++                TextFieldWithToolBar(
++                    text: $amount,
++                    placeholder: "0",
++                    numberFormatter: amountFormatter,
++                    unitsText: food.unit,
++                    spokenLabel: String(localized: "Amount")
++                )
++            }
++            if let serving = food.serving {
++                HStack {
++                    servingButton("½", serving / 2)
++                    servingButton("1", serving)
++                    servingButton("2", serving * 2)
++                    Text("servings").foregroundStyle(.secondary)
++                }
++            }
++        }.listRowBackground(Color.chart)
++
++        let macros = food.macros(for: amount).wholeGrams
++        let isComplete = !state.useFPUconversion || (macros.fat != nil && macros.protein != nil)
++
++        Section {
++            macroRow(Text("This adds"), macros, onlyCarbs: !state.useFPUconversion).fontWeight(.semibold)
++            if isComplete {
++                Toggle("Save as Preset", isOn: $saveAsPreset)
++            }
++        } footer: {
++            if !state.useFPUconversion {
++                Text(
++                    "Only carbs will be added. To add fat and protein too, turn on Enable Fat and Protein Entries in Meal Settings."
++                )
++            } else if !isComplete {
++                Text("The database is missing a macro. Enter it by hand from the label after adding this.")
++            }
++        }.listRowBackground(Color.chart)
++
++        Button {
++            add(food, macros)
++        } label: {
++            Text("Add to Meal")
++                .font(.headline)
++                .foregroundStyle(Color.white)
++                .frame(maxWidth: .infinity, alignment: .center)
++        }
++        .disabled(amount <= 0)
++        .listRowBackground(amount <= 0 ? Color(.systemGray3) : Color(.systemBlue))
++    }
++
++    private func servingButton(_ title: String, _ value: Decimal) -> some View {
++        Button(title) { amount = value }
++            .buttonStyle(.bordered)
++            .accessibilityLabel(Text("\(title) servings"))
++    }
++
++    private func macroRow(_ title: Text, _ macros: ScannedFood.Macros, onlyCarbs: Bool = false) -> some View {
++        VStack(alignment: .leading, spacing: 4) {
++            title.font(.footnote).foregroundStyle(.secondary)
++            HStack {
++                macro(Text("Carbs"), macros.carbs)
++                if !onlyCarbs {
++                    macro(Text("Fat"), macros.fat)
++                    macro(Text("Protein"), macros.protein)
++                }
++            }
++        }
++        .accessibilityElement(children: .combine)
++    }
++
++    private func macro(_ title: Text, _ grams: Decimal?) -> some View {
++        VStack(alignment: .leading) {
++            title.font(.caption)
++            if let grams {
++                Text("\(grams.formatted()) g")
++            } else {
++                Text("No data").foregroundStyle(.orange)
++            }
++        }
++        .frame(maxWidth: .infinity, alignment: .leading)
++    }
++
++    private func add(_ food: ScannedFood, _ macros: ScannedFood.Macros) {
++        state.carbs += macros.carbs
++        // Saved fat and protein turn into extra carbs even while their fields are hidden, so never fill hidden fields.
++        if state.useFPUconversion {
++            state.fat += macros.fat ?? 0
++            state.protein += macros.protein ?? 0
++        }
++        if saveAsPreset {
++            savePreset(named: "\(food.name), \(amount.formatted()) \(food.unit)", macros)
++        }
++        dismiss()
++    }
++
++    private func savePreset(named dish: String, _ macros: ScannedFood.Macros) {
++        let request = MealPresetStored.fetchRequest() as NSFetchRequest<MealPresetStored>
++        request.predicate = NSPredicate(format: "dish == %@", dish)
++        do {
++            let preset = try moc.fetch(request).first ?? MealPresetStored(context: moc)
++            preset.dish = dish
++            preset.carbs = macros.carbs as NSDecimalNumber
++            if state.useFPUconversion {
++                preset.fat = macros.fat as NSDecimalNumber?
++                preset.protein = macros.protein as NSDecimalNumber?
++            }
++            try moc.save()
++        } catch {
++            warning(.treatments, "Saving scanned food as meal preset failed", error: error)
++        }
++    }
++}
++
++/// Reports the first grocery barcode the camera sees.
++private struct FoodBarcodeCamera: UIViewControllerRepresentable {
++    let didScan: (String) -> Void
++
++    static var isAvailable: Bool {
++        DataScannerViewController.isSupported && DataScannerViewController.isAvailable
++    }
++
++    func makeUIViewController(context: Context) -> DataScannerViewController {
++        let scanner = DataScannerViewController(
++            recognizedDataTypes: [.barcode(symbologies: [.ean13, .ean8, .upce])],
++            isHighlightingEnabled: true
++        )
++        scanner.delegate = context.coordinator
++        return scanner
++    }
++
++    func updateUIViewController(_ scanner: DataScannerViewController, context _: Context) {
++        if !scanner.isScanning {
++            try? scanner.startScanning()
++        }
++    }
++
++    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator _: Coordinator) {
++        scanner.stopScanning()
++    }
++
++    func makeCoordinator() -> Coordinator {
++        Coordinator(didScan: didScan)
++    }
++
++    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
++        private let didScan: (String) -> Void
++        private var handled = false
++
++        init(didScan: @escaping (String) -> Void) {
++            self.didScan = didScan
++        }
++
++        func dataScanner(
++            _ scanner: DataScannerViewController,
++            didAdd addedItems: [RecognizedItem],
++            allItems _: [RecognizedItem]
++        ) {
++            guard !handled else { return }
++            for item in addedItems {
++                guard case let .barcode(barcode) = item,
++                      let code = barcode.payloadStringValue,
++                      !FoodLookup.codes(for: code).isEmpty
++                else { continue }
++                handled = true
++                scanner.stopScanning()
++                didScan(code)
++                return
++            }
++        }
++    }
++}
+diff --git a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+index f3561c101689dd8c9a63ce60e32fc44e260ecae8..30ba32ff1f7c1c379d3c6240a404171d5949298e 100644
+--- a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
++++ b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+@@ -22,6 +22,7 @@ extension Treatments {
+         @State var state = StateModel()
+ 
+         @State private var showPresetSheet = false
++        @State private var showFoodScanner = false
+         @State private var autofocus: Bool = true
+         @State private var calculatorDetent = PresentationDetent.large
+         @State private var pushed: Bool = false
+@@ -513,6 +514,12 @@ extension Treatments {
+                             }.listRowBackground(Color.chart)
+ 
+                             Section {
++                                Button {
++                                    showFoodScanner = true
++                                } label: {
++                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
++                                }
++
+                                 carbsTextField()
+                                     .id(FocusedField.carbs)
+ 
+@@ -672,6 +679,9 @@ extension Treatments {
+             }) {
+                 MealPresetView(state: state)
+             }
++            .sheet(isPresented: $showFoodScanner) {
++                FoodScanView(state: state)
++            }
+             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
+                 Button("OK", role: .cancel) {
+                     state.hideModal()
+diff --git a/TrioTests/FoodScanTests.swift b/TrioTests/FoodScanTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ef7d78db3f0ca0ffd174848d3aec321f66ec2b
+--- /dev/null
++++ b/TrioTests/FoodScanTests.swift
+@@ -0,0 +1,71 @@
++import Foundation
++import Testing
++
++@testable import Trio
++
++@Suite("Food barcode lookup") struct FoodScanTests {
++    private func parse(_ product: String) throws -> ScannedFood {
++        try FoodLookup.parse(Data(#"{"status":1,"product":\#(product)}"#.utf8))
++    }
++
++    @Test("Scales all three macros to the amount eaten") func testScaling() throws {
++        let food = try parse("""
++        {"product_name":"Cheerios","brands":"Cheerios","serving_quantity":39,"serving_quantity_unit":"g",
++        "nutriments":{"carbohydrates_100g":74.3589743589744,"fat_100g":6.41025641025641,"proteins_100g":12.8205128205128}}
++        """)
++        #expect(food.name == "Cheerios")
++        #expect(food.serving == 39)
++        #expect(food.macros(for: 39) == .init(carbs: 29, fat: 2.5, protein: 5))
++        #expect(food.macros(for: 39).wholeGrams == .init(carbs: 29, fat: 3, protein: 5))
++        #expect(food.macros(for: 78) == .init(carbs: 58, fat: 5, protein: 10))
++    }
++
++    @Test("Food without any macros is refused, never read as 0 g") func testNoMacros() {
++        #expect(throws: FoodLookup.Failure.noNutrition("Pepsi")) {
++            try parse(#"{"product_name":"Pepsi","nutriments":{"sodium_unit":"g"}}"#)
++        }
++        // Open Food Facts sends an empty list, not an empty object, when it knows nothing
++        #expect(throws: FoodLookup.Failure.noNutrition("Pepsi")) {
++            try parse(#"{"product_name":"Pepsi","nutriments":[]}"#)
++        }
++    }
++
++    @Test("A single missing macro stays missing, a real zero stays zero") func testPartialMacros() throws {
++        let food = try parse(#"{"product_name":"X","nutriments":{"carbohydrates_100g":"10.5","proteins_100g":0}}"#)
++        #expect(food.macros(for: 200) == .init(carbs: 21, fat: nil, protein: 0))
++        #expect(food.serving == nil)
++    }
++
++    @Test("Impossible numbers are refused") func testImpossibleMacros() {
++        #expect(throws: FoodLookup.Failure.impossible("X")) {
++            try parse(#"{"product_name":"X","nutriments":{"carbohydrates_100g":250,"fat_100g":1,"proteins_100g":1}}"#)
++        }
++        #expect(throws: FoodLookup.Failure.impossible("X")) {
++            try parse(#"{"product_name":"X","nutriments":{"carbohydrates_100g":-1,"fat_100g":1,"proteins_100g":1}}"#)
++        }
++        #expect(throws: FoodLookup.Failure.impossible("X")) {
++            try parse(#"{"product_name":"X","nutriments":{"carbohydrates_100g":60,"fat_100g":40,"proteins_100g":20}}"#)
++        }
++    }
++
++    @Test("Unknown products are reported as not found") func testUnknownProduct() {
++        #expect(throws: FoodLookup.Failure.notFound) {
++            try FoodLookup.parse(Data(#"{"status":0,"status_verbose":"product not found"}"#.utf8))
++        }
++    }
++
++    @Test("Mistyped barcodes are caught by their check digit") func testCheckDigit() {
++        #expect(FoodLookup.codes(for: "3017620422003") == ["3017620422003"])
++        #expect(FoodLookup.codes(for: "041196910759") == ["041196910759"])
++        #expect(FoodLookup.codes(for: "3017620422004").isEmpty)
++        #expect(FoodLookup.codes(for: "12").isEmpty)
++        #expect(FoodLookup.codes(for: "30176x0422003").isEmpty)
++        #expect(FoodLookup.codes(for: "").isEmpty)
++    }
++
++    @Test("Short barcodes on cans expand to the full number") func testShortBarcode() {
++        #expect(FoodLookup.codes(for: "04963406") == ["049000006346", "04963406"])
++        // an ordinary eight-digit EAN-8 is left alone
++        #expect(FoodLookup.codes(for: "96385074") == ["96385074"])
++    }
++}
