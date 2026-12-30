@@ -1,5 +1,5 @@
 diff --git a/Trio/Resources/Info.plist b/Trio/Resources/Info.plist
-index 8019da5f76c34f7f1fb94837e3884c6e97969f7a..ea63e733ac19f1ef03e30d4a9a7e21919362bcfb 100644
+index 8019da5..ea63e73 100644
 --- a/Trio/Resources/Info.plist
 +++ b/Trio/Resources/Info.plist
 @@ -82,7 +82,7 @@
@@ -12,7 +12,7 @@ index 8019da5f76c34f7f1fb94837e3884c6e97969f7a..ea63e733ac19f1ef03e30d4a9a7e2191
  	<string>Contact is used to create a Apple Watch complication</string>
  	<key>NSFaceIDUsageDescription</key>
 diff --git a/Trio/Resources/InfoPlist.xcstrings b/Trio/Resources/InfoPlist.xcstrings
-index 256ea131f0a2af830f67990a47659d3d66c27070..8f58b51ccb8006fbf2567f864cd19e6ad62824b5 100644
+index 256ea13..8f58b51 100644
 --- a/Trio/Resources/InfoPlist.xcstrings
 +++ b/Trio/Resources/InfoPlist.xcstrings
 @@ -1136,7 +1136,7 @@
@@ -24,16 +24,56 @@ index 256ea131f0a2af830f67990a47659d3d66c27070..8f58b51ccb8006fbf2567f864cd19e6a
            }
          },
          "es" : {
+diff --git a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+index f3561c1..30ba32f 100644
+--- a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
++++ b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+@@ -22,6 +22,7 @@ extension Treatments {
+         @State var state = StateModel()
+ 
+         @State private var showPresetSheet = false
++        @State private var showFoodScanner = false
+         @State private var autofocus: Bool = true
+         @State private var calculatorDetent = PresentationDetent.large
+         @State private var pushed: Bool = false
+@@ -513,6 +514,12 @@ extension Treatments {
+                             }.listRowBackground(Color.chart)
+ 
+                             Section {
++                                Button {
++                                    showFoodScanner = true
++                                } label: {
++                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
++                                }
++
+                                 carbsTextField()
+                                     .id(FocusedField.carbs)
+ 
+@@ -672,6 +679,9 @@ extension Treatments {
+             }) {
+                 MealPresetView(state: state)
+             }
++            .sheet(isPresented: $showFoodScanner) {
++                FoodScanView(state: state)
++            }
+             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
+                 Button("OK", role: .cancel) {
+                     state.hideModal()
 diff --git a/Trio/Sources/Modules/FoodScan/FoodLookup.swift b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20f089272f
+index 0000000..e178fc6
 --- /dev/null
 +++ b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,276 @@
 +import Foundation
 +
-+/// A packaged food from Open Food Facts.
++/// A packaged food from a verified local label or Open Food Facts.
 +struct ScannedFood: Equatable {
++    enum Source: Equatable {
++        case localLabel
++        case openFoodFacts
++    }
++
 +    /// Fat and protein are nil when the database does not know them, which is not the same as 0 g.
 +    struct Macros: Equatable {
 +        var carbs: Decimal
@@ -49,15 +89,66 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +    }
 +
 +    let name: String
-+    /// Per 100 g, or per 100 ml for drinks.
++    /// Per 100 g, or per 100 ml for drinks (nil when sourced directly from a per-serving local label).
 +    let per100: Macros
++    /// Per-serving macros when sourced from a verified local label without a gram basis.
++    let perServingDirect: Macros?
 +    let serving: Decimal?
-+    /// "g" or "ml"
++    let servingLabel: String?
++    /// Total package quantity in `unit` when known and matching `unit`.
++    let packageQuantity: Decimal?
++    let servingsPerContainer: Decimal?
++    /// "g", "ml", or "serving"
 +    let unit: String
++    let source: Source
++    let canonicalBarcode: String?
++
++    init(
++        name: String,
++        per100: Macros,
++        serving: Decimal?,
++        unit: String,
++        packageQuantity: Decimal? = nil,
++        servingsPerContainer: Decimal? = nil,
++        servingLabel: String? = nil,
++        perServingDirect: Macros? = nil,
++        source: Source = .openFoodFacts,
++        canonicalBarcode: String? = nil
++    ) {
++        self.name = name
++        self.per100 = per100
++        self.perServingDirect = perServingDirect
++        self.serving = serving
++        self.servingLabel = servingLabel
++        self.packageQuantity = packageQuantity
++        self.servingsPerContainer = servingsPerContainer
++        self.unit = unit
++        self.source = source
++        self.canonicalBarcode = canonicalBarcode
++    }
++
++    var isPerServingMode: Bool { perServingDirect != nil }
++
++    /// Every fresh scan starts at one labeled serving when known.
++    var defaultAmount: Decimal {
++        if isPerServingMode { return 1 }
++        return serving ?? 0
++    }
++
++    /// Amount corresponding to the entire package, only when package contents are known.
++    var wholePackageAmount: Decimal? {
++        if isPerServingMode {
++            return servingsPerContainer.flatMap { $0 > 0 ? $0 : nil }
++        }
++        return packageQuantity.flatMap { $0 > 0 ? $0 : nil }
++    }
 +
 +    /// One decimal, like a label. The database cuts off its per 100 g numbers, so 2.5 g would otherwise come back as 2.4999 g.
 +    func macros(for amount: Decimal) -> Macros {
-+        per100.map { ($0 * amount / 100).rounded(toPlaces: 1) }
++        if let perServingDirect {
++            return perServingDirect.map { ($0 * amount).rounded(toPlaces: 1) }
++        }
++        return per100.map { ($0 * amount / 100).rounded(toPlaces: 1) }
 +    }
 +}
 +
@@ -85,13 +176,53 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +        }
 +    }
 +
-+    static func food(barcode: String) async throws -> ScannedFood {
-+        let codes = codes(for: barcode)
-+        guard !codes.isEmpty else { throw Failure.badBarcode }
++    static func fromLocalLabel(_ label: MarkEVerifiedLabel) -> ScannedFood? {
++        guard let carbs = label.perServing.carbsGrams, carbs >= 0 else { return nil }
++        return ScannedFood(
++            name: label.productName?.isEmpty == false ? label.productName! : String(localized: "Saved food"),
++            per100: .init(carbs: carbs, fat: label.perServing.fatGrams, protein: label.perServing.proteinGrams),
++            serving: 1,
++            unit: "serving",
++            packageQuantity: nil,
++            servingsPerContainer: label.servingsPerContainer,
++            servingLabel: label.servingSizeText,
++            perServingDirect: .init(carbs: carbs, fat: label.perServing.fatGrams, protein: label.perServing.proteinGrams),
++            source: .localLabel,
++            canonicalBarcode: label.canonicalBarcode
++        )
++    }
 +
-+        for code in codes {
++    static func food(
++        barcode: String,
++        labelStore: MarkEVerifiedLabelStore = MarkEVerifiedLabelStore(fileURL: MarkEVerifiedLabelStore.defaultFileURL)
++    ) async throws -> ScannedFood {
++        let candidates = codes(for: barcode)
++        guard !candidates.isEmpty else { throw Failure.badBarcode }
++
++        // Verified local labels win offline and take precedence over crowd-edited records.
++        for code in candidates {
++            if let local = try? labelStore.lookup(barcode: code),
++               let food = fromLocalLabel(local)
++            {
++                return food
++            }
++        }
++
++        for code in candidates {
 +            do {
-+                return try await fetch(code)
++                let parsed = try await fetch(code)
++                return ScannedFood(
++                    name: parsed.name,
++                    per100: parsed.per100,
++                    serving: parsed.serving,
++                    unit: parsed.unit,
++                    packageQuantity: parsed.packageQuantity,
++                    servingsPerContainer: parsed.servingsPerContainer,
++                    servingLabel: parsed.servingLabel,
++                    perServingDirect: nil,
++                    source: .openFoodFacts,
++                    canonicalBarcode: MarkEBarcode.normalize(code)
++                )
 +            } catch Failure.notFound {
 +                continue
 +            }
@@ -100,7 +231,7 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +    }
 +
 +    private static func fetch(_ code: String) async throws -> ScannedFood {
-+        let fields = "product_name,brands,serving_quantity,serving_quantity_unit,nutriments"
++        let fields = "product_name,brands,serving_quantity,serving_quantity_unit,product_quantity,product_quantity_unit,nutriments"
 +        guard let url = URL(string: "https://world.openfoodfacts.org/api/v2/product/\(code).json?fields=\(fields)") else {
 +            throw Failure.badBarcode
 +        }
@@ -134,11 +265,20 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +        let macros = [carbs, fat ?? 0, protein ?? 0]
 +        guard macros.allSatisfy({ $0 >= 0 }), macros.reduce(0, +) <= 105 else { throw Failure.impossible(name) }
 +
++        let unit = product["serving_quantity_unit"] as? String == "ml" ? "ml" : "g"
++        let serving = number(product["serving_quantity"]).flatMap { $0 > 0 ? $0 : nil }
++        let rawPackageUnit = product["product_quantity_unit"] as? String
++        let packageUnitMatches = rawPackageUnit == nil || rawPackageUnit == unit
++        let packageQuantity = packageUnitMatches
++            ? number(product["product_quantity"]).flatMap { $0 > 0 ? $0 : nil }
++            : nil
++
 +        return ScannedFood(
 +            name: name,
 +            per100: .init(carbs: carbs, fat: fat, protein: protein),
-+            serving: number(product["serving_quantity"]).flatMap { $0 > 0 ? $0 : nil },
-+            unit: product["serving_quantity_unit"] as? String == "ml" ? "ml" : "g"
++            serving: serving,
++            unit: unit,
++            packageQuantity: packageQuantity
 +        )
 +    }
 +
@@ -151,10 +291,29 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +        }
 +    }
 +
-+    /// The numbers to look up for a barcode, best first. Empty when the check digit says it was misread or mistyped.
++    /// Candidate barcodes to check, best first, preserving leading zeros and retrying UPC-A <-> EAN-13 equivalents.
 +    static func codes(for barcode: String) -> [String] {
-+        if let full = expandedUPCE(barcode), hasValidCheckDigit(full) { return [full, barcode] }
-+        return hasValidCheckDigit(barcode) ? [barcode] : []
++        var result = [String]()
++        func add(_ code: String) {
++            if hasValidCheckDigit(code), !result.contains(code) {
++                result.append(code)
++            }
++            if code.count == 12, hasValidCheckDigit("0" + code), !result.contains("0" + code) {
++                result.append("0" + code)
++            } else if code.count == 13, code.hasPrefix("0") {
++                let upc = String(code.dropFirst())
++                if hasValidCheckDigit(upc), !result.contains(upc) {
++                    result.append(upc)
++                }
++            }
++        }
++        if let full = expandedUPCE(barcode), hasValidCheckDigit(full) {
++            add(full)
++            if !result.contains(barcode) { result.append(barcode) }
++        } else {
++            add(barcode)
++        }
++        return result
 +    }
 +
 +    private static func digits(_ code: String) -> [Int]? {
@@ -184,10 +343,10 @@ index 0000000000000000000000000000000000000000..eee63ce19a8e238ac1168ede6d1c1e20
 +}
 diff --git a/Trio/Sources/Modules/FoodScan/FoodScanView.swift b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced68cb7606
+index 0000000..5cacbb7
 --- /dev/null
 +++ b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,456 @@
 +import AVFoundation
 +import CoreData
 +import SwiftUI
@@ -215,6 +374,8 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +    @State private var cameraAllowed: Bool?
 +    @State private var amount: Decimal = 0
 +    @State private var saveAsPreset = false
++    @State private var showLabelEditor = false
++    private let labelStore = MarkEVerifiedLabelStore(fileURL: MarkEVerifiedLabelStore.defaultFileURL)
 +
 +    private var amountFormatter: NumberFormatter {
 +        let formatter = NumberFormatter()
@@ -244,6 +405,9 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +                    case let .failed(message):
 +                        Section {
 +                            Text(message)
++                            if let barcode, MarkEBarcode.normalize(barcode) != nil || !FoodLookup.codes(for: barcode).isEmpty {
++                                Button("Enter & Save Nutrition Label") { showLabelEditor = true }
++                            }
 +                        }.listRowBackground(Color.chart)
 +                    case let .found(food):
 +                        foundSections(food)
@@ -268,20 +432,40 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +            }
 +            .task { cameraAllowed = await AVCaptureDevice.requestAccess(for: .video) }
 +            .task(id: barcode) { await lookUp() }
++            .sheet(isPresented: $showLabelEditor) {
++                if let activeBarcode = barcode, let canonical = FoodLookup.codes(for: activeBarcode).first.flatMap(MarkEBarcode.normalize) ?? MarkEBarcode.normalize(activeBarcode) {
++                    LocalLabelEditorSheet(
++                        canonicalBarcode: canonical,
++                        existing: try? labelStore.lookup(barcode: canonical),
++                        onSave: { saved in
++                            do {
++                                try labelStore.save(saved)
++                                if let food = FoodLookup.fromLocalLabel(saved) {
++                                    amount = food.defaultAmount
++                                    phase = .found(food)
++                                }
++                            } catch {
++                                phase = .failed("Could not save the label on this phone.")
++                            }
++                        }
++                    )
++                }
++            }
 +        }
 +    }
 +
 +    // MARK: - Finding the food
 +
 +    private func lookUp() async {
-+        guard let barcode else { return }
++        guard let requested = barcode else { return }
 +        phase = .loading
 +        do {
-+            let food = try await FoodLookup.food(barcode: barcode)
-+            guard !Task.isCancelled else { return }
++            let food = try await FoodLookup.food(barcode: requested, labelStore: labelStore)
++            guard !Task.isCancelled, barcode == requested else { return }
++            amount = food.defaultAmount
 +            phase = .found(food)
 +        } catch {
-+            guard !Task.isCancelled else { return }
++            guard !Task.isCancelled, barcode == requested else { return }
 +            phase = .failed(error.localizedDescription)
 +        }
 +    }
@@ -316,6 +500,10 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +            HStack {
 +                TextField("Numbers under the barcode", text: $typedBarcode)
 +                    .keyboardType(.numberPad)
++                    .onSubmit {
++                        let cleaned = typedBarcode.filter { !$0.isWhitespace }
++                        if !cleaned.isEmpty { barcode = cleaned }
++                    }
 +                Button("Look Up") { barcode = typedBarcode.filter { !$0.isWhitespace } }
 +                    .buttonStyle(.borderless)
 +                    .disabled(typedBarcode.isEmpty)
@@ -327,33 +515,64 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +
 +    @ViewBuilder private func foundSections(_ food: ScannedFood) -> some View {
 +        Section {
-+            Text(food.name).font(.headline)
-+            if let serving = food.serving {
-+                macroRow(Text("Per serving, \(serving.formatted()) \(food.unit)"), food.macros(for: serving))
++            HStack {
++                Text(food.name).font(.headline)
++                Spacer()
++                if food.source == .localLabel {
++                    Text("Saved label")
++                        .font(.caption.weight(.semibold))
++                        .foregroundStyle(.green)
++                }
 +            }
-+            macroRow(Text("Per 100 \(food.unit)"), food.macros(for: 100))
++            if let serving = food.serving {
++                let heading = food.isPerServingMode
++                    ? Text("Per serving\(food.servingLabel.map { ", \($0)" } ?? "")")
++                    : Text("Per serving, \(serving.formatted()) \(food.unit)")
++                macroRow(heading, food.macros(for: serving))
++            }
++            if !food.isPerServingMode {
++                macroRow(Text("Per 100 \(food.unit)"), food.macros(for: 100))
++            }
++            if food.canonicalBarcode != nil {
++                Button(food.source == .localLabel ? "Edit Saved Label" : "Save Corrected Label") {
++                    showLabelEditor = true
++                }
++                if food.source == .localLabel, let code = food.canonicalBarcode {
++                    Button("Forget Saved Label", role: .destructive) {
++                        try? labelStore.forget(barcode: code)
++                        Task { await lookUp() }
++                    }
++                }
++            }
 +        } footer: {
-+            Text("Anyone can edit this database. Check these numbers against the label.")
++            Text(
++                food.source == .localLabel
++                    ? "Loaded from your verified per-serving label saved on this phone (works offline)."
++                    : "Anyone can edit this database. Check these numbers against the label."
++            )
 +        }.listRowBackground(Color.chart)
 +
 +        Section(header: Text("How much did you eat?")) {
 +            HStack {
-+                Text("Amount")
++                Text(food.isPerServingMode ? "Servings" : "Amount")
 +                Spacer()
 +                TextFieldWithToolBar(
 +                    text: $amount,
 +                    placeholder: "0",
 +                    numberFormatter: amountFormatter,
-+                    unitsText: food.unit,
-+                    spokenLabel: String(localized: "Amount")
++                    unitsText: food.isPerServingMode ? "servings" : food.unit,
++                    spokenLabel: food.isPerServingMode ? String(localized: "Servings") : String(localized: "Amount")
 +                )
 +            }
 +            if let serving = food.serving {
 +                HStack {
 +                    servingButton("½", serving / 2)
 +                    servingButton("1", serving)
++                    servingButton("1½", serving * Decimal(string: "1.5")!)
 +                    servingButton("2", serving * 2)
-+                    Text("servings").foregroundStyle(.secondary)
++                    if let whole = food.wholePackageAmount {
++                        servingButton("All", whole)
++                    }
 +                }
 +            }
 +        }.listRowBackground(Color.chart)
@@ -362,14 +581,14 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +        let isComplete = !state.useFPUconversion || (macros.fat != nil && macros.protein != nil)
 +
 +        Section {
-+            macroRow(Text("This adds"), macros, onlyCarbs: !state.useFPUconversion).fontWeight(.semibold)
++            macroRow(Text("This adds"), macros, previewOnlyFatProtein: !state.useFPUconversion).fontWeight(.semibold)
 +            if isComplete {
 +                Toggle("Save as Preset", isOn: $saveAsPreset)
 +            }
 +        } footer: {
 +            if !state.useFPUconversion {
 +                Text(
-+                    "Only carbs will be added. To add fat and protein too, turn on Enable Fat and Protein Entries in Meal Settings."
++                    "Only carbs will be added. Fat and protein are preview only while conversion is off in Meal Settings."
 +                )
 +            } else if !isComplete {
 +                Text("The database is missing a macro. Enter it by hand from the label after adding this.")
@@ -394,15 +613,13 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +            .accessibilityLabel(Text("\(title) servings"))
 +    }
 +
-+    private func macroRow(_ title: Text, _ macros: ScannedFood.Macros, onlyCarbs: Bool = false) -> some View {
++    private func macroRow(_ title: Text, _ macros: ScannedFood.Macros, previewOnlyFatProtein: Bool = false) -> some View {
 +        VStack(alignment: .leading, spacing: 4) {
 +            title.font(.footnote).foregroundStyle(.secondary)
 +            HStack {
 +                macro(Text("Carbs"), macros.carbs)
-+                if !onlyCarbs {
-+                    macro(Text("Fat"), macros.fat)
-+                    macro(Text("Protein"), macros.protein)
-+                }
++                macro(previewOnlyFatProtein ? Text("Fat (preview)") : Text("Fat"), macros.fat)
++                macro(previewOnlyFatProtein ? Text("Protein (preview)") : Text("Protein"), macros.protein)
 +            }
 +        }
 +        .accessibilityElement(children: .combine)
@@ -509,47 +726,89 @@ index 0000000000000000000000000000000000000000..0cf302f3d787ebe8805516477956dced
 +        }
 +    }
 +}
-diff --git a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-index f3561c101689dd8c9a63ce60e32fc44e260ecae8..30ba32ff1f7c1c379d3c6240a404171d5949298e 100644
---- a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-+++ b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-@@ -22,6 +22,7 @@ extension Treatments {
-         @State var state = StateModel()
- 
-         @State private var showPresetSheet = false
-+        @State private var showFoodScanner = false
-         @State private var autofocus: Bool = true
-         @State private var calculatorDetent = PresentationDetent.large
-         @State private var pushed: Bool = false
-@@ -513,6 +514,12 @@ extension Treatments {
-                             }.listRowBackground(Color.chart)
- 
-                             Section {
-+                                Button {
-+                                    showFoodScanner = true
-+                                } label: {
-+                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
-+                                }
 +
-                                 carbsTextField()
-                                     .id(FocusedField.carbs)
- 
-@@ -672,6 +679,9 @@ extension Treatments {
-             }) {
-                 MealPresetView(state: state)
-             }
-+            .sheet(isPresented: $showFoodScanner) {
-+                FoodScanView(state: state)
++/// Saves verified per-serving label values locally by barcode (never stores chosen meal portion or images).
++private struct LocalLabelEditorSheet: View {
++    let canonicalBarcode: String
++    let onSave: (MarkEVerifiedLabel) -> Void
++    @Environment(\.dismiss) private var dismiss
++
++    @State private var productName: String
++    @State private var servingSize: String
++    @State private var servingsPerContainer: String
++    @State private var carbs: String
++    @State private var fat: String
++    @State private var protein: String
++
++    init(canonicalBarcode: String, existing: MarkEVerifiedLabel?, onSave: @escaping (MarkEVerifiedLabel) -> Void) {
++        self.canonicalBarcode = canonicalBarcode
++        self.onSave = onSave
++        _productName = State(initialValue: existing?.productName ?? "")
++        _servingSize = State(initialValue: existing?.servingSizeText ?? "")
++        _servingsPerContainer = State(initialValue: existing?.servingsPerContainer.map { $0.formatted() } ?? "")
++        _carbs = State(initialValue: existing?.perServing.carbsGrams.map { $0.formatted() } ?? "")
++        _fat = State(initialValue: existing?.perServing.fatGrams.map { $0.formatted() } ?? "")
++        _protein = State(initialValue: existing?.perServing.proteinGrams.map { $0.formatted() } ?? "")
++    }
++
++    private func parseDecimal(_ raw: String) -> Decimal? {
++        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
++        guard !cleaned.isEmpty, let val = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")), val >= 0 else {
++            return nil
++        }
++        return val
++    }
++
++    private var parsedCarbs: Decimal? { parseDecimal(carbs) }
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section(header: Text("Product")) {
++                    TextField("Product name", text: $productName)
++                    TextField("Serving size (e.g. 1 bar)", text: $servingSize)
++                    TextField("Servings per container (optional)", text: $servingsPerContainer)
++                        .keyboardType(.decimalPad)
++                }
++                Section(header: Text("Per serving (grams)"), footer: Text("Leave fat or protein blank if missing on the label. Canceling keeps any saved product unchanged.")) {
++                    TextField("Total Carbohydrate (g)", text: $carbs).keyboardType(.decimalPad)
++                    TextField("Total Fat (g, optional)", text: $fat).keyboardType(.decimalPad)
++                    TextField("Protein (g, optional)", text: $protein).keyboardType(.decimalPad)
++                }
 +            }
-             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
-                 Button("OK", role: .cancel) {
-                     state.hideModal()
++            .navigationTitle("Save Label")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
++                ToolbarItem(placement: .confirmationAction) {
++                    Button("Save") {
++                        guard let carbVal = parsedCarbs else { return }
++                        onSave(MarkEVerifiedLabel(
++                            canonicalBarcode: canonicalBarcode,
++                            productName: productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : productName.trimmingCharacters(in: .whitespacesAndNewlines),
++                            servingSizeText: servingSize.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : servingSize.trimmingCharacters(in: .whitespacesAndNewlines),
++                            servingsPerContainer: parseDecimal(servingsPerContainer),
++                            perServing: MarkENutrients(
++                                carbsGrams: carbVal,
++                                fatGrams: parseDecimal(fat),
++                                proteinGrams: parseDecimal(protein)
++                            ),
++                            updatedAt: Date()
++                        ))
++                        dismiss()
++                    }
++                    .disabled(parsedCarbs == nil)
++                }
++            }
++        }
++    }
++}
 diff --git a/TrioTests/FoodScanTests.swift b/TrioTests/FoodScanTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0ef7d78db3f0ca0ffd174848d3aec321f66ec2b
+index 0000000..178709e
 --- /dev/null
 +++ b/TrioTests/FoodScanTests.swift
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,112 @@
 +import Foundation
 +import Testing
 +
@@ -608,7 +867,8 @@ index 0000000000000000000000000000000000000000..b0ef7d78db3f0ca0ffd174848d3aec32
 +
 +    @Test("Mistyped barcodes are caught by their check digit") func testCheckDigit() {
 +        #expect(FoodLookup.codes(for: "3017620422003") == ["3017620422003"])
-+        #expect(FoodLookup.codes(for: "041196910759") == ["041196910759"])
++        #expect(FoodLookup.codes(for: "041196910759") == ["041196910759", "0041196910759"])
++        #expect(FoodLookup.codes(for: "0041196910759") == ["0041196910759", "041196910759"])
 +        #expect(FoodLookup.codes(for: "3017620422004").isEmpty)
 +        #expect(FoodLookup.codes(for: "12").isEmpty)
 +        #expect(FoodLookup.codes(for: "30176x0422003").isEmpty)
@@ -616,8 +876,48 @@ index 0000000000000000000000000000000000000000..b0ef7d78db3f0ca0ffd174848d3aec32
 +    }
 +
 +    @Test("Short barcodes on cans expand to the full number") func testShortBarcode() {
-+        #expect(FoodLookup.codes(for: "04963406") == ["049000006346", "04963406"])
++        #expect(FoodLookup.codes(for: "04963406") == ["049000006346", "0049000006346", "04963406"])
 +        // an ordinary eight-digit EAN-8 is left alone
 +        #expect(FoodLookup.codes(for: "96385074") == ["96385074"])
++    }
++
++    @Test("Package quantity enables entire-package quick button only when units match") func testPackageQuantity() throws {
++        let matching = try parse("""
++        {"product_name":"Bar Pack","serving_quantity":40,"serving_quantity_unit":"g","product_quantity":80,"product_quantity_unit":"g",
++        "nutriments":{"carbohydrates_100g":50,"fat_100g":15,"proteins_100g":10}}
++        """)
++        #expect(matching.defaultAmount == 40)
++        #expect(matching.wholePackageAmount == 80)
++        #expect(matching.macros(for: 80) == .init(carbs: 40, fat: 12, protein: 8))
++
++        let mismatched = try parse("""
++        {"product_name":"Drink","serving_quantity":240,"serving_quantity_unit":"ml","product_quantity":1,"product_quantity_unit":"kg",
++        "nutriments":{"carbohydrates_100g":10}}
++        """)
++        #expect(mismatched.defaultAmount == 240)
++        #expect(mismatched.wholePackageAmount == nil)
++    }
++
++    @Test("Verified local label loads offline ahead of network and resets to one serving") func testLocalLabelPrecedence() async throws {
++        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("foodscan-local-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: dir) }
++
++        let store = MarkEVerifiedLabelStore(fileURL: dir.appendingPathComponent("labels.json"))
++        try store.save(MarkEVerifiedLabel(
++            canonicalBarcode: "041196910759",
++            productName: "My Bar",
++            servingSizeText: "1 bar",
++            servingsPerContainer: 2,
++            perServing: MarkENutrients(carbsGrams: 20, fatGrams: 6, proteinGrams: 4),
++            updatedAt: Date(timeIntervalSince1970: 1_800_000_000)
++        ))
++
++        let found = try await FoodLookup.food(barcode: "0041196910759", labelStore: store)
++        #expect(found.source == .localLabel)
++        #expect(found.defaultAmount == 1)
++        #expect(found.wholePackageAmount == 2)
++        #expect(found.macros(for: Decimal(string: "0.5")!) == .init(carbs: 10, fat: 3, protein: 2))
++        #expect(found.macros(for: 2) == .init(carbs: 40, fat: 12, protein: 8))
 +    }
 +}

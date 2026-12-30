@@ -232,10 +232,10 @@ index f73465e..74416f9 100644
          }
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 0000000..fcca7e6
+index 0000000..e7341e0
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,1668 @@
+@@ -0,0 +1,1728 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -1904,12 +1904,72 @@ index 0000000..fcca7e6
 +        }
 +    }
 +}
++
++// MARK: - W5 Mock Delivery Receipt Log
++
++/// Distinguishes calculation, request, simulated pump acknowledgment, refusal, and cancellation.
++struct WhoopDeliveryReceipt: Codable, Equatable, Identifiable {
++    enum Stage: String, Codable, Equatable {
++        case calculated
++        case requested
++        case enacted
++        case blocked
++        case failed
++        case uncertain
++        case cancelled
++    }
++
++    let id: UUID
++    let date: Date
++    let action: String
++    let stage: Stage
++    let targetMGDL: Double?
++    let rateUPerHr: Double?
++    let smbUnits: Double?
++    let whoopScalePercent: Int?
++    let detail: String
++
++    init(
++        id: UUID = UUID(),
++        date: Date = Date(),
++        action: String,
++        stage: Stage,
++        targetMGDL: Double? = nil,
++        rateUPerHr: Double? = nil,
++        smbUnits: Double? = nil,
++        whoopScalePercent: Int? = nil,
++        detail: String
++    ) {
++        self.id = id
++        self.date = date
++        self.action = action
++        self.stage = stage
++        self.targetMGDL = targetMGDL
++        self.rateUPerHr = rateUPerHr
++        self.smbUnits = smbUnits
++        self.whoopScalePercent = whoopScalePercent
++        self.detail = detail
++    }
++}
++
++struct WhoopDeliveryAuditLog: Codable, Equatable {
++    static let maxEntries = 200
++    static let defaultsKey = "whoop.deliveryAuditLog"
++    private(set) var entries: [WhoopDeliveryReceipt] = []
++
++    mutating func append(_ receipt: WhoopDeliveryReceipt) {
++        entries.append(receipt)
++        if entries.count > Self.maxEntries {
++            entries.removeFirst(entries.count - Self.maxEntries)
++        }
++    }
++}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 0000000..5875d9b
+index 0000000..d35254e
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1244 @@
+@@ -0,0 +1,1288 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2112,6 +2172,7 @@ index 0000000..5875d9b
 +    @Published private(set) var learner = WhoopLearner()
 +    @Published private(set) var sessionLedger = WhoopSessionLedger()
 +    @Published private(set) var diagnostics = WhoopDiagnosticsLog()
++    @Published private(set) var deliveryAudit = WhoopDeliveryAuditLog()
 +    @Published var maxHeartRate: Int { didSet { defaults.set(maxHeartRate, forKey: Key.maxHeartRate) } }
 +
 +    /// Single latest-reading timestamp shared across Home and WHOOP details.
@@ -2196,6 +2257,8 @@ index 0000000..5875d9b
 +            .flatMap { try? JSONDecoder().decode(WhoopLearner.self, from: $0) } ?? WhoopLearner()
 +        sessionLedger = defaults.data(forKey: WhoopSessionLedger.defaultsKey)
 +            .flatMap { try? JSONDecoder().decode(WhoopSessionLedger.self, from: $0) } ?? WhoopSessionLedger()
++        deliveryAudit = defaults.data(forKey: WhoopDeliveryAuditLog.defaultsKey)
++            .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
 +        scale = defaults.data(forKey: WhoopInsulinScale.key)
 +            .flatMap { try? JSONDecoder().decode(WhoopInsulinScale.self, from: $0) }
 +        loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
@@ -2381,6 +2444,12 @@ index 0000000..5875d9b
 +        sessionLedger = ledger
 +        guard !isDemo else { return }
 +        defaults.set(try? JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
++    }
++
++    private func recordDelivery(_ receipt: WhoopDeliveryReceipt) {
++        deliveryAudit.append(receipt)
++        guard !isDemo else { return }
++        defaults.set(try? JSONEncoder().encode(deliveryAudit), forKey: WhoopDeliveryAuditLog.defaultsKey)
 +    }
 +
 +    /// Reconciles synced or imported WHOOP workouts into the durable W3 session ledger without altering dosing.
@@ -2574,14 +2643,42 @@ index 0000000..5875d9b
 +        let stale = !connectivity(at: Date()).isFresh
 +        let lock = insulinLock
 +        guard Self.mayStartGym(answer: answer, stale: stale, lock: lock) else {
-+            note = stale ? "Heart rate is out of date. Insulin is unchanged." : lock
++            let reason = stale ? "Heart rate is out of date. Insulin is unchanged." : (lock ?? "Locked")
++            note = reason
++            recordDelivery(WhoopDeliveryReceipt(action: "gym_start", stage: .blocked, targetMGDL: 130, detail: reason))
 +            return
 +        }
 +        change {
 +            guard try await self.gym.running()?.isWhoopGym != true else { return }
 +            let snapshot = try await self.determination(after: nil)
-+            try await self.gym.start {
-+                self.insulinLock == nil && self.connectivity(at: Date()).isFresh
++            self.recordDelivery(WhoopDeliveryReceipt(
++                action: "gym_start",
++                stage: .requested,
++                targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
++                rateUPerHr: snapshot?.basalRate,
++                smbUnits: snapshot?.smallBolus,
++                whoopScalePercent: self.percentNow,
++                detail: "Requested WHOOP Gym target"
++            ))
++            do {
++                try await self.gym.start {
++                    self.insulinLock == nil && self.connectivity(at: Date()).isFresh
++                }
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "gym_start",
++                    stage: .enacted,
++                    targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
++                    whoopScalePercent: self.percentNow,
++                    detail: "WHOOP Gym target activated in Core Data"
++                ))
++            } catch {
++                self.recordDelivery(WhoopDeliveryReceipt(
++                    action: "gym_start",
++                    stage: .failed,
++                    targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
++                    detail: error.localizedDescription
++                ))
++                throw error
 +            }
 +            self.before = snapshot
 +            self.after = nil
@@ -2591,7 +2688,14 @@ index 0000000..5875d9b
 +
 +    func cancelGym() {
 +        session.reject()
-+        change { try await self.gym.cancel() }
++        change {
++            try await self.gym.cancel()
++            self.recordDelivery(WhoopDeliveryReceipt(
++                action: "gym_cancel",
++                stage: .cancelled,
++                detail: "WHOOP Gym target cancelled"
++            ))
++        }
 +    }
 +
 +    private func change(_ action: @escaping @MainActor() async throws -> Void) {
@@ -4613,10 +4717,10 @@ index 0000000..9296fe6
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 0000000..36c62b5
+index 0000000..8d45a54
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,836 @@
+@@ -0,0 +1,869 @@
 +import CoreData
 +import Foundation
 +import LoopKit
@@ -5451,5 +5555,38 @@ index 0000000..36c62b5
 +        }
 +        #expect(service.sessionLedger.sessions.count == 1)
 +        #expect(service.scale == nil)
++    }
++
++    @Test("A 65-second hiccup preserves a qualified session so expiry can finish it cleanly") func testBriefHiccupPreservesQualifiedSession() throws {
++        let env = try makeService()
++        defer { env.defaults.removePersistentDomain(forName: env.suite) }
++        let service = env.service
++        service.applyBluetoothAvailability(.poweredOn, at: start)
++        service.handleConnected(at: start)
++        service.handleHeartRateUpdates(.enabled, at: start)
++        // Feed 12 busy minutes (135 bpm) to qualify the session.
++        for minute in 0 ..< 12 {
++            let base = start.addingTimeInterval(Double(minute * 60))
++            service.handleReading(HeartRateReading(bpm: 135), at: base)
++            service.handleReading(HeartRateReading(bpm: 135), at: base.addingTimeInterval(30))
++        }
++        // Trigger a 65-second gap — must NOT drop the qualified session.
++        let afterGap = start.addingTimeInterval(12 * 60 + 35)
++        service.handleReading(HeartRateReading(bpm: 80), at: afterGap)
++        // After 10 quiet minutes from lastBusy, refresh expires the qualified session into W3 ledger.
++        service.refresh(at: afterGap.addingTimeInterval(12 * 60))
++        #expect(service.sessionLedger.sessions.count == 1)
++    }
++
++    @Test("W5 delivery audit log caps at 200 entries and distinguishes stages") func testDeliveryAuditLog() {
++        var audit = WhoopDeliveryAuditLog()
++        for i in 0 ..< 205 {
++            audit.append(WhoopDeliveryReceipt(action: "loop_\(i)", stage: .calculated, detail: "calc"))
++        }
++        #expect(audit.entries.count == WhoopDeliveryAuditLog.maxEntries)
++        audit.append(WhoopDeliveryReceipt(action: "gym_start", stage: .blocked, targetMGDL: 130, detail: "locked"))
++        audit.append(WhoopDeliveryReceipt(action: "gym_start", stage: .enacted, targetMGDL: 130, detail: "ok"))
++        audit.append(WhoopDeliveryReceipt(action: "gym_cancel", stage: .cancelled, detail: "user"))
++        #expect(audit.entries.suffix(3).map(\.stage) == [.blocked, .enacted, .cancelled])
 +    }
 +}
