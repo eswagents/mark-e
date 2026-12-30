@@ -1,5 +1,5 @@
 diff --git a/Trio/Sources/APS/APSManager.swift b/Trio/Sources/APS/APSManager.swift
-index 2b70fb5..af01c3d 100644
+index 2b70fb5..01bf0df 100644
 --- a/Trio/Sources/APS/APSManager.swift
 +++ b/Trio/Sources/APS/APSManager.swift
 @@ -3,6 +3,7 @@ import CoreData
@@ -26,18 +26,25 @@ index 2b70fb5..af01c3d 100644
          lastDosingMode = settingsManager.settings.dosingMode
          broadcaster.register(SettingsObserver.self, observer: self)
          subscribe()
-@@ -860,6 +868,18 @@ final class BaseAPSManager: APSManager, Injectable {
+@@ -860,17 +868,84 @@ final class BaseAPSManager: APSManager, Injectable {
              throw APSError.manualBasalTemp(message: "Loop not possible during the manual basal temp")
          }
  
 +        // Re-check WHOOP safety right before enacting in case pump, upload, or algorithm settings flipped mid-loop.
++        let usedWhoopScale = openAPS.lastDeterminationUsedWhoop
 +        let currentPreferences = await storage.retrieveAsync(OpenAPS.Settings.preferences, as: Preferences.self)
 +        if let reason = WhoopInsulinScale.enactmentBlockReason(
-+            usedWhoopScale: openAPS.lastDeterminationUsedWhoop,
++            usedWhoopScale: usedWhoopScale,
 +            hasSimulatedPump: pump is MockPumpManager,
 +            uploadsToNightscout: settingsManager.settings.isUploadEnabled,
 +            preferences: currentPreferences
 +        ) {
++            WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                action: "loop_enact",
++                stage: .blocked,
++                whoopScalePercent: WhoopInsulinScale.current(),
++                detail: reason
++            ))
 +            warning(.loop, reason)
 +            throw APSError.apsError(message: reason)
 +        }
@@ -45,6 +52,69 @@ index 2b70fb5..af01c3d 100644
          let (rateDecimal, durationInSeconds, smbToDeliver) = try await setValues(determinationID: determinationID)
  
          if let rate = rateDecimal, let duration = durationInSeconds {
+-            try await performBasal(pump: pump, rate: rate, duration: duration)
+-            info(.loop, "Temp basal enacted: \(rate) U/h for \(Int(duration / 60)) min")
++            do {
++                try await performBasal(pump: pump, rate: rate, duration: duration)
++                if usedWhoopScale {
++                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                        action: "loop_basal",
++                        stage: .enacted,
++                        rateUPerHr: rate.doubleValue,
++                        whoopScalePercent: WhoopInsulinScale.current(),
++                        detail: "Mock temp basal enacted for \(Int(duration / 60)) min"
++                    ))
++                }
++                info(.loop, "Temp basal enacted: \(rate) U/h for \(Int(duration / 60)) min")
++            } catch {
++                if usedWhoopScale {
++                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                        action: "loop_basal",
++                        stage: .failed,
++                        rateUPerHr: rate.doubleValue,
++                        whoopScalePercent: WhoopInsulinScale.current(),
++                        detail: error.localizedDescription
++                    ))
++                }
++                throw error
++            }
+         }
+ 
+         // only perform a bolus if smbToDeliver is > 0
+         if let smb = smbToDeliver, smb.compare(NSDecimalNumber(value: 0)) == .orderedDescending {
+-            try await performBolus(pump: pump, smbToDeliver: smb)
+-            info(.loop, "SMB enacted: \(smb) U")
++            do {
++                try await performBolus(pump: pump, smbToDeliver: smb)
++                if usedWhoopScale {
++                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                        action: "loop_smb",
++                        stage: .enacted,
++                        smbUnits: smb.doubleValue,
++                        whoopScalePercent: WhoopInsulinScale.current(),
++                        detail: "Mock SMB enacted"
++                    ))
++                }
++                info(.loop, "SMB enacted: \(smb) U")
++            } catch {
++                if usedWhoopScale {
++                    let stage: WhoopDeliveryReceipt.Stage = {
++                        if case PumpManagerError.uncertainDelivery = error { return .uncertain }
++                        return .failed
++                    }()
++                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                        action: "loop_smb",
++                        stage: stage,
++                        smbUnits: smb.doubleValue,
++                        whoopScalePercent: WhoopInsulinScale.current(),
++                        detail: error.localizedDescription
++                    ))
++                }
++                throw error
++            }
+         }
+         return true
+     }
 diff --git a/Trio/Sources/APS/OpenAPS/OpenAPS.swift b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 index c62d647..9a72932 100644
 --- a/Trio/Sources/APS/OpenAPS/OpenAPS.swift
@@ -232,10 +302,10 @@ index f73465e..74416f9 100644
          }
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 0000000..e7341e0
+index 0000000..46a0632
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,1728 @@
+@@ -0,0 +1,1735 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -1963,13 +2033,20 @@ index 0000000..e7341e0
 +            entries.removeFirst(entries.count - Self.maxEntries)
 +        }
 +    }
++
++    static func record(_ receipt: WhoopDeliveryReceipt, in defaults: UserDefaults = .standard) {
++        var log = defaults.data(forKey: defaultsKey)
++            .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
++        log.append(receipt)
++        defaults.set(try? JSONEncoder().encode(log), forKey: defaultsKey)
++    }
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 0000000..d35254e
+index 0000000..61f7922
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1288 @@
+@@ -0,0 +1,1292 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2447,9 +2524,13 @@ index 0000000..d35254e
 +    }
 +
 +    private func recordDelivery(_ receipt: WhoopDeliveryReceipt) {
-+        deliveryAudit.append(receipt)
-+        guard !isDemo else { return }
-+        defaults.set(try? JSONEncoder().encode(deliveryAudit), forKey: WhoopDeliveryAuditLog.defaultsKey)
++        guard !isDemo else {
++            deliveryAudit.append(receipt)
++            return
++        }
++        WhoopDeliveryAuditLog.record(receipt, in: defaults)
++        deliveryAudit = defaults.data(forKey: WhoopDeliveryAuditLog.defaultsKey)
++            .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
 +    }
 +
 +    /// Reconciles synced or imported WHOOP workouts into the durable W3 session ledger without altering dosing.

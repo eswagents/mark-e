@@ -1,9 +1,9 @@
 diff --git a/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
 new file mode 100644
-index 0000000..9b8ffca
+index 0000000..ed36678
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/MarkEMealDraft.swift
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,382 @@
 +import Foundation
 +
 +// MARK: - B2 Barcode Normalization & Portion Arithmetic
@@ -279,12 +279,119 @@ index 0000000..9b8ffca
 +        return high - low
 +    }
 +}
++
++// MARK: - B3 Nutrition Facts OCR Text Parser
++
++struct MarkEParsedLabel: Equatable {
++    var servingSizeText: String?
++    var servingsPerContainer: Decimal?
++    var nutrients: MarkENutrients
++    var hasMultipleColumns: Bool
++    /// Field keys ("carbs", "fat", "protein", "servingSize", "servingsPerContainer") needing user review.
++    var uncertainFields: Set<String>
++}
++
++/// Parses recognized Nutrition Facts text locally while ignoring subrows and flagging dual-column panels.
++enum MarkELabelTextParser {
++    static func parse(_ rawText: String) -> MarkEParsedLabel {
++        let lines = rawText
++            .split(whereSeparator: \.isNewline)
++            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
++            .filter { !$0.isEmpty }
++        let joinedLower = lines.joined(separator: " ").lowercased()
++
++        let hasDualHeader = (joinedLower.contains("per serving") &&
++            (joinedLower.contains("per container") || joinedLower.contains("per package") || joinedLower.contains("per 100")))
++
++        var servingSize: String?
++        var servingsPerContainer: Decimal?
++        var carbs: Decimal?
++        var fat: Decimal?
++        var protein: Decimal?
++        var multipleColumns = hasDualHeader
++        var uncertain = Set<String>()
++
++        for line in lines {
++            let lower = line.lowercased()
++
++            if servingSize == nil, lower.contains("serving size") {
++                if let range = line.range(of: "serving size", options: .caseInsensitive) {
++                    let tail = line[range.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
++                    if !tail.isEmpty { servingSize = tail }
++                }
++            } else if servingsPerContainer == nil,
++                      lower.contains("servings per container") || lower.contains("servings per package")
++            {
++                let nums = extractPlainNumbers(from: line)
++                if let first = nums.first, first > 0 { servingsPerContainer = first }
++            }
++
++            if lower.contains("total carb"), !lower.contains("fiber"), !lower.contains("sugar") {
++                let parsed = extractGramAmounts(from: line)
++                if parsed.count > 1 { multipleColumns = true; uncertain.insert("carbs") }
++                if carbs == nil, let first = parsed.first { carbs = first }
++            } else if lower.contains("total fat"), !lower.contains("saturated"), !lower.contains("trans"),
++                      !lower.contains("polyunsaturated"), !lower.contains("monounsaturated")
++            {
++                let parsed = extractGramAmounts(from: line)
++                if parsed.count > 1 { multipleColumns = true; uncertain.insert("fat") }
++                if fat == nil, let first = parsed.first { fat = first }
++            } else if lower.hasPrefix("protein") || lower.contains(" protein ") {
++                let parsed = extractGramAmounts(from: line)
++                if parsed.count > 1 { multipleColumns = true; uncertain.insert("protein") }
++                if protein == nil, let first = parsed.first { protein = first }
++            }
++        }
++
++        if carbs == nil { uncertain.insert("carbs") }
++        if fat == nil { uncertain.insert("fat") }
++        if protein == nil { uncertain.insert("protein") }
++        if servingSize == nil { uncertain.insert("servingSize") }
++        if hasDualHeader {
++            uncertain.formUnion(["carbs", "fat", "protein"])
++        }
++
++        return MarkEParsedLabel(
++            servingSizeText: servingSize,
++            servingsPerContainer: servingsPerContainer,
++            nutrients: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein),
++            hasMultipleColumns: multipleColumns,
++            uncertainFields: uncertain
++        )
++    }
++
++    private static func extractGramAmounts(from line: String) -> [Decimal] {
++        guard let regex = try? NSRegularExpression(pattern: #"(\d+(?:[.,]\d+)?)\s*(mg|g)\b"#, options: .caseInsensitive) else {
++            return []
++        }
++        let nsRange = NSRange(line.startIndex..., in: line)
++        return regex.matches(in: line, range: nsRange).compactMap { match in
++            guard let numRange = Range(match.range(at: 1), in: line),
++                  let unitRange = Range(match.range(at: 2), in: line)
++            else { return nil }
++            let normalized = line[numRange].replacingOccurrences(of: ",", with: ".")
++            guard let value = Decimal(string: normalized, locale: Locale(identifier: "en_US_POSIX")), value >= 0 else {
++                return nil
++            }
++            return line[unitRange].lowercased() == "mg" ? value / Decimal(1000) : value
++        }
++    }
++
++    private static func extractPlainNumbers(from line: String) -> [Decimal] {
++        guard let regex = try? NSRegularExpression(pattern: #"(\d+(?:[.,]\d+)?)"#) else { return [] }
++        let nsRange = NSRange(line.startIndex..., in: line)
++        return regex.matches(in: line, range: nsRange).compactMap { match in
++            guard let r = Range(match.range(at: 1), in: line) else { return nil }
++            return Decimal(string: line[r].replacingOccurrences(of: ",", with: "."), locale: Locale(identifier: "en_US_POSIX"))
++        }
++    }
++}
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
 new file mode 100644
-index 0000000..6dbda5e
+index 0000000..d94ca9c
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/MarkEMealDraftTests.swift
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,192 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -438,5 +545,42 @@ index 0000000..6dbda5e
 +            MarkEPhotoAlternative(label: "2 slices", nutrients: MarkENutrients(carbsGrams: 52, fatGrams: 18, proteinGrams: 22))
 +        ]
 +        #expect(MarkEPhotoClarifier.singleQuestion(questionText: "How many slices?", alternatives: large) == "How many slices?")
++    }
++
++    @Test func labelTextParserExtractsMacrosIgnoresSubrowsHandlesUnitsAndFlagsDualColumns() {
++        let singleColumn = """
++        Nutrition Facts
++        About 2 servings per container
++        Serving size: 1 bar (40g)
++        Total Fat 6,5 g
++          Saturated Fat 2g
++          Trans Fat 0g
++        Total Carbohydrate 20g
++          Dietary Fiber 3g
++          Total Sugars 8g
++          Includes 5g Added Sugars
++        Protein 4000 mg
++        """
++        let parsed = MarkELabelTextParser.parse(singleColumn)
++        #expect(!parsed.hasMultipleColumns)
++        #expect(parsed.servingSizeText == "1 bar (40g)")
++        #expect(parsed.servingsPerContainer == 2)
++        #expect(parsed.nutrients == MarkENutrients(carbsGrams: 20, fatGrams: Decimal(string: "6.5"), proteinGrams: 4))
++        #expect(parsed.uncertainFields.isEmpty)
++
++        let dualColumn = """
++        Nutrition Facts
++        Per Serving    Per Container
++        Total Fat 6g   12g
++        Total Carbohydrate 20g 40g
++        Protein 4g     8g
++        """
++        let dual = MarkELabelTextParser.parse(dualColumn)
++        #expect(dual.hasMultipleColumns)
++        #expect(dual.uncertainFields.contains("carbs"))
++        #expect(dual.uncertainFields.contains("fat"))
++        #expect(dual.uncertainFields.contains("protein"))
++        // Always takes the first (per-serving) column as starting suggestion, flagged uncertain.
++        #expect(dual.nutrients.carbsGrams == 20)
 +    }
 +}
