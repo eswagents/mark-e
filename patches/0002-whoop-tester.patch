@@ -581,10 +581,10 @@ index e9d10682f..7cd57f073 100644
                              NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 000000000..67fb6fa88
+index 000000000..45968996d
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,765 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -768,6 +768,17 @@ index 000000000..67fb6fa88
 +
 +    var pairedName: String? { defaults.string(forKey: Key.deviceName) }
 +    var insulinLock: String? { gym.lock() }
++
++    /// Why the algorithm would ignore a cut right now, or nil when it would use one.
++    /// Trio divides sensitivity by any percentage override, and the logarithmic dynamic
++    /// ISF curve then multiplies by that sensitivity, so a cut would ask for more insulin
++    /// rather than less. The app refuses to act there, and this says so before a workout
++    /// rather than after one has been wasted.
++    var algorithmLock: String? {
++        guard let preferences = resolver.resolve(SettingsManager.self)?.preferences else { return nil }
++        guard !WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: preferences) else { return nil }
++        return "Insulin is unchanged because Dynamic ISF is set to its logarithmic curve, where a cut would raise insulin instead of lowering it. In Settings, under Algorithm, either turn Dynamic ISF off or switch it to Sigmoid."
++    }
 +
 +    private enum Key {
 +        static let deviceID = "whoop.deviceID"
@@ -1341,7 +1352,7 @@ index 000000000..67fb6fa88
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 000000000..92f3f688b
+index 000000000..dd8ac8a65
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 @@ -0,0 +1,283 @@
@@ -1427,9 +1438,9 @@ index 000000000..92f3f688b
 +                LabeledContent("Experimental profile scale") {
 +                    Text("\(service.percentNow)% requested until ") + Text(scale.end, style: .time)
 +                }
-+                Text("Blocked with logarithmic dynamic ISF. Actual simulated delivery can vary.")
 +                Text(scale.reason).font(.footnote).foregroundStyle(.secondary)
 +            }
++            if let blocked = service.algorithmLock { Text(blocked).foregroundStyle(.orange) }
 +            if let answer = service.lastAnswer { LabeledContent("Last answer", value: answer) }
 +            if let note = service.note { Text(note).foregroundStyle(.orange) }
 +            if let lock = service.insulinLock { Text(lock).font(.footnote).foregroundStyle(.secondary) }
@@ -1763,10 +1774,10 @@ index 000000000..387335d2c
 +}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 000000000..149b9ce52
+index 000000000..3b0583919
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,362 @@
 +import CoreData
 +import Foundation
 +import Swinject
@@ -1970,6 +1981,23 @@ index 000000000..149b9ce52
 +            learner.learn(from: start.addingTimeInterval(Double(i) * 86400), needed: i % 10 < 6 ? 0 : 0.20)
 +        }
 +        #expect(learner.cut > 0 && learner.cut < WhoopLearner.maxCut)
++    }
++
++    @Test("The screen says when a setting would make the cut pointless") func testAlgorithmLock() {
++        var p = Preferences()
++        // Trio's default dynamic ISF curve: a cut would raise insulin, so WHOOP stands back.
++        p.useNewFormula = true
++        p.sigmoid = false
++        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: p))
++        // The two settings where a cut does lower insulin.
++        p.sigmoid = true
++        #expect(WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: p))
++        p.useNewFormula = false
++        p.sigmoid = false
++        #expect(WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: p))
++        // The pump and upload locks are separate, and still bite.
++        #expect(!WhoopInsulinScale.allowed(mock: false, uploading: false, preferences: p))
++        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: true, preferences: p))
 +    }
 +
 +    @Test("An app update keeps what the cut has learned") func testLearnerUpgrade() throws {
