@@ -1,5 +1,5 @@
 diff --git a/Trio/Sources/APS/APSManager.swift b/Trio/Sources/APS/APSManager.swift
-index 2b70fb5..01bf0df 100644
+index 2b70fb57e..ec9ad1d94 100644
 --- a/Trio/Sources/APS/APSManager.swift
 +++ b/Trio/Sources/APS/APSManager.swift
 @@ -3,6 +3,7 @@ import CoreData
@@ -10,9 +10,20 @@ index 2b70fb5..01bf0df 100644
  import SwiftDate
  import Swinject
  
-@@ -251,7 +252,14 @@ final class BaseAPSManager: APSManager, Injectable {
+@@ -163,6 +164,8 @@ private actor LoopGuard {
+ 
+ final class BaseAPSManager: APSManager, Injectable {
+     private let processQueue = DispatchQueue(label: "BaseAPSManager.processQueue")
++    /// Kept so the WHOOP Gym target can be re-checked at enactment; `@Injected` cannot reach it.
++    private let whoopResolver: Resolver
+     private let therapyProfileManagerLock = NSLock()
+     private var resolvedTherapyProfileManager: TherapyProfileManager?
+     @Injected() private var storage: FileStorage!
+@@ -250,8 +253,16 @@ final class BaseAPSManager: APSManager, Injectable {
+     }
  
      init(resolver: Resolver) {
++        whoopResolver = resolver
          injectServices(resolver)
 -        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage)
 +        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage) {
@@ -26,7 +37,7 @@ index 2b70fb5..01bf0df 100644
          lastDosingMode = settingsManager.settings.dosingMode
          broadcaster.register(SettingsObserver.self, observer: self)
          subscribe()
-@@ -860,17 +868,84 @@ final class BaseAPSManager: APSManager, Injectable {
+@@ -860,17 +871,105 @@ final class BaseAPSManager: APSManager, Injectable {
              throw APSError.manualBasalTemp(message: "Loop not possible during the manual basal temp")
          }
  
@@ -43,6 +54,27 @@ index 2b70fb5..01bf0df 100644
 +                action: "loop_enact",
 +                stage: .blocked,
 +                whoopScalePercent: WhoopInsulinScale.current(),
++                detail: reason
++            ))
++            warning(.loop, reason)
++            throw APSError.apsError(message: reason)
++        }
++
++        // The Gym temp target changes every dose while it runs, so it is re-checked here too.
++        // Cancelling it in `refresh` alone is too late: that only runs after a loop has succeeded.
++        let whoopGym = WhoopGymTarget(resolver: whoopResolver)
++        if let gymRunning = try? await whoopGym.running(), gymRunning.isWhoopGym,
++           let reason = WhoopGymTarget.enactmentBlockReason(
++               gymRunning: true,
++               hasSimulatedPump: pump is MockPumpManager,
++               uploadsToNightscout: settingsManager.settings.isUploadEnabled
++           )
++        {
++            try? await whoopGym.cancel()
++            WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
++                action: "loop_enact",
++                stage: .blocked,
++                targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
 +                detail: reason
 +            ))
 +            warning(.loop, reason)
@@ -116,7 +148,7 @@ index 2b70fb5..01bf0df 100644
          return true
      }
 diff --git a/Trio/Sources/APS/OpenAPS/OpenAPS.swift b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
-index c62d647..9a72932 100644
+index c62d647ad..9a7293233 100644
 --- a/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 +++ b/Trio/Sources/APS/OpenAPS/OpenAPS.swift
 @@ -18,7 +18,31 @@ final class OpenAPS {
@@ -207,105 +239,12 @@ index c62d647..9a72932 100644
                  isf: activeOverrides.first?.isf ?? false,
                  cr: activeOverrides.first?.cr ?? false,
                  smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,
-diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
-index d04c050..f485241 100644
---- a/Trio/Sources/Application/TrioApp.swift
-+++ b/Trio/Sources/Application/TrioApp.swift
-@@ -83,6 +83,7 @@ extension Notification.Name {
-         _ = resolver.resolve(MealTimeReminderService.self)!
-         _ = resolver.resolve(GlucoseAlertCoordinator.self)!
-         _ = resolver.resolve(NotLoopingMonitor.self)!
-+        resolver.resolve(WhoopService.self)!.start()
-         _ = DeviceAlertsStore.shared
-         // Last: needs the pump manager's AlertResponder registration and the
-         // seeded DeviceAlertsStore in place before re-presenting alerts.
-diff --git a/Trio/Sources/Assemblies/ServiceAssembly.swift b/Trio/Sources/Assemblies/ServiceAssembly.swift
-index 735a9cc..aa2d39c 100644
---- a/Trio/Sources/Assemblies/ServiceAssembly.swift
-+++ b/Trio/Sources/Assemblies/ServiceAssembly.swift
-@@ -41,5 +41,7 @@ final class ServiceAssembly: Assembly {
-         container.register(TelemetryAttestor.self) { r in TelemetryAttestor(resolver: r) }
-             .inObjectScope(.container)
-         container.register(LogExport.self) { r in LogExport(resolver: r) }
-+        container.register(WhoopService.self) { r in WhoopService(resolver: r) }
-+            .inObjectScope(.container)
-     }
- }
-diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-index 82b4306..231662d 100644
---- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
-+++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-@@ -242,8 +242,11 @@ extension Home {
-                         BluetoothRequiredView()
-                     } else {
-                         HStack(alignment: .center, spacing: 0) {
--                            pumpView
--                                .frame(maxWidth: .infinity, alignment: .leading)
-+                            VStack(alignment: .leading, spacing: 4) {
-+                                pumpView
-+                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
-+                            }
-+                            .frame(maxWidth: .infinity, alignment: .leading)
- 
-                             glucoseView
-                                 .frame(width: 130)
-diff --git a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-index e9d1068..7cd57f0 100644
---- a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-+++ b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
-@@ -279,6 +279,12 @@ extension Settings {
-                     )
-                     .listRowBackground(Color.chart)
- 
-+                    Section(
-+                        header: Text("WHOOP"),
-+                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
-+                    )
-+                    .listRowBackground(Color.chart)
-+
-                     Section(
-                         content: {
-                             NavigationLink(destination: ReportProblemView(state: state)) {
-diff --git a/Trio/Sources/Services/Storage/FileStorage.swift b/Trio/Sources/Services/Storage/FileStorage.swift
-index f73465e..74416f9 100644
---- a/Trio/Sources/Services/Storage/FileStorage.swift
-+++ b/Trio/Sources/Services/Storage/FileStorage.swift
-@@ -148,21 +148,21 @@ final class BaseFileStorage: FileStorage {
-     }
- 
-     func append<Value: JSON, T: Equatable>(_ newValues: [Value], to name: String, uniqBy keyPath: KeyPath<Value, T>) {
--        if let value = retrieve(name, as: Value.self) {
--            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
--                save(newValues, as: name)
--                return
--            }
--            append(newValues, to: name)
--        } else if var values = retrieve(name, as: [Value].self) {
-+        if var values = retrieve(name, as: [Value].self) {
-             for newValue in newValues {
-                 if let index = values.firstIndex(where: { $0[keyPath: keyPath] == newValue[keyPath: keyPath] }) {
-                     values[index] = newValue
-                 } else {
-                     values.append(newValue)
-                 }
--                save(values, as: name)
-             }
-+            save(values, as: name)
-+        } else if let value = retrieve(name, as: Value.self) {
-+            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
-+                save(newValues, as: name)
-+                return
-+            }
-+            append(newValues, to: name)
-         } else {
-             save(newValues, as: name)
-         }
 diff --git a/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
 new file mode 100644
-index 0000000..46a0632
+index 000000000..00418a0da
 --- /dev/null
 +++ b/Trio/Sources/APS/OpenAPSSwift/WhoopRules.swift
-@@ -0,0 +1,1735 @@
+@@ -0,0 +1,1779 @@
 +import Foundation
 +
 +// MARK: - Bluetooth message
@@ -460,6 +399,40 @@ index 0000000..46a0632
 +    case neither = "Neither"
 +
 +    var id: String { rawValue }
++}
++
++// MARK: - Gym target safety lock
++
++/// Why WHOOP may not change insulin right now, in plain words, or nil when it may.
++///
++/// This lives in the algorithm sources rather than the app target so the safety rules are
++/// covered by the fast test suite and do not need a simulator to verify. `WhoopGymTarget`
++/// in the app wraps these, reading the live pump and upload settings.
++enum WhoopGymLock {
++    /// Another Trio on the same Nightscout can import temp targets and run them on a real pump.
++    static func reason(hasSimulatedPump: Bool, uploadsToNightscout: Bool) -> String? {
++        guard hasSimulatedPump else { return "Insulin is unchanged. WHOOP only works with the Pump Simulator." }
++        guard !uploadsToNightscout else {
++            return "Insulin is unchanged. Turn off Nightscout upload first, so a real Trio cannot pick this up."
++        }
++        return nil
++    }
++
++    /// Why a determination must not be enacted while our target is running.
++    ///
++    /// A running target keeps shaping every dose, so the lock is re-asked at enactment and not
++    /// only when the target started. Cancelling in `refresh` alone is too late, because that
++    /// runs after a loop has already succeeded.
++    static func enactmentBlockReason(
++        gymRunning: Bool,
++        hasSimulatedPump: Bool,
++        uploadsToNightscout: Bool
++    ) -> String? {
++        guard gymRunning,
++              let reason = reason(hasSimulatedPump: hasSimulatedPump, uploadsToNightscout: uploadsToNightscout)
++        else { return nil }
++        return "WHOOP Gym determination blocked before enactment. " + reason
++    }
 +}
 +
 +// MARK: - Insulin percentage
@@ -706,7 +679,7 @@ index 0000000..46a0632
 +        return busy >= 10 && !rejected && now.timeIntervalSince(lastBusy) < 21600 ? lastBusy : nil
 +    }
 +
-+    var localID: UUID = UUID()
++    var localID = UUID()
 +    var startedAt: Date? { firstBusy }
 +    var qualified: Bool { busy >= 10 && !rejected }
 +    private var previous: Date?
@@ -1154,13 +1127,13 @@ index 0000000..46a0632
 +        var quoted = false
 +        var closed = false
 +        for c in line {
-+            if c == "," && !quoted {
++            if c == ",", !quoted {
 +                result.append(field)
 +                field = ""
 +                closed = false
 +            } else if c == "\"" {
 +                if closed { field.append(c) }
-+                else if !quoted && !field.isEmpty { throw ImportError.invalidFile }
++                else if !quoted, !field.isEmpty { throw ImportError.invalidFile }
 +                quoted.toggle()
 +                closed = !quoted
 +            } else {
@@ -1474,8 +1447,7 @@ index 0000000..46a0632
 +    private(set) var cachedTrainingExamples: [WhoopTrainingExample] = []
 +
 +    /// Records or updates a local automatic detection with a stable `localID` and reconciles against known workouts.
-+    @discardableResult
-+    mutating func recordDetection(
++    @discardableResult  mutating func recordDetection(
 +        localID: UUID = UUID(),
 +        start: Date,
 +        end: Date,
@@ -1532,8 +1504,7 @@ index 0000000..46a0632
 +    }
 +
 +    /// Syncs a batch of WHOOP workouts (new arrivals, edits, deletions). Ignores stale revisions and never triggers dosing.
-+    @discardableResult
-+    mutating func sync(workouts incoming: [WhoopWorkoutRecord]) -> Bool {
++    @discardableResult  mutating func sync(workouts incoming: [WhoopWorkoutRecord]) -> Bool {
 +        var changed = false
 +        for workout in incoming {
 +            guard workout.deleted || workout.end > workout.start else { continue }
@@ -1614,7 +1585,9 @@ index 0000000..46a0632
 +        }
 +
 +        // 3. Emit one WHOOP-only session record for each unbound, non-ambiguous, non-deleted workout.
-+        for workout in activeUnboundWorkouts where !boundWhoopIDs.contains(workout.whoopID) && !reservedAmbiguousWhoopIDs.contains(workout.whoopID) {
++        for workout in activeUnboundWorkouts
++            where !boundWhoopIDs.contains(workout.whoopID) && !reservedAmbiguousWhoopIDs.contains(workout.whoopID)
++        {
 +            var record = WhoopSessionRecord(localID: UUID())
 +            applyWorkout(workout, to: &record)
 +            sessions.append(record)
@@ -1813,7 +1786,10 @@ index 0000000..46a0632
 +        let score: Score?
 +
 +        enum CodingKeys: String, CodingKey {
-+            case id, start, end, score
++            case id
++            case start
++            case end
++            case score
 +            case updatedAt = "updated_at"
 +            case timezoneOffset = "timezone_offset"
 +            case sportName = "sport_name"
@@ -1853,7 +1829,11 @@ index 0000000..46a0632
 +        var scoredPerformance: Double? { scoreState == "SCORED" ? score?.sleepPerformancePercentage : nil }
 +
 +        enum CodingKeys: String, CodingKey {
-+            case id, start, end, nap, score
++            case id
++            case start
++            case end
++            case nap
++            case score
 +            case scoreState = "score_state"
 +        }
 +    }
@@ -1904,7 +1884,10 @@ index 0000000..46a0632
 +        var strainIfComplete: Double? { isComplete ? score?.strain : nil }
 +
 +        enum CodingKeys: String, CodingKey {
-+            case id, start, end, score
++            case id
++            case start
++            case end
++            case score
 +            case scoreState = "score_state"
 +        }
 +    }
@@ -2041,12 +2024,71 @@ index 0000000..46a0632
 +        defaults.set(try? JSONEncoder().encode(log), forKey: defaultsKey)
 +    }
 +}
+diff --git a/Trio/Sources/Application/TrioApp.swift b/Trio/Sources/Application/TrioApp.swift
+index d04c05095..f485241ce 100644
+--- a/Trio/Sources/Application/TrioApp.swift
++++ b/Trio/Sources/Application/TrioApp.swift
+@@ -83,6 +83,7 @@ extension Notification.Name {
+         _ = resolver.resolve(MealTimeReminderService.self)!
+         _ = resolver.resolve(GlucoseAlertCoordinator.self)!
+         _ = resolver.resolve(NotLoopingMonitor.self)!
++        resolver.resolve(WhoopService.self)!.start()
+         _ = DeviceAlertsStore.shared
+         // Last: needs the pump manager's AlertResponder registration and the
+         // seeded DeviceAlertsStore in place before re-presenting alerts.
+diff --git a/Trio/Sources/Assemblies/ServiceAssembly.swift b/Trio/Sources/Assemblies/ServiceAssembly.swift
+index 735a9cc37..aa2d39c13 100644
+--- a/Trio/Sources/Assemblies/ServiceAssembly.swift
++++ b/Trio/Sources/Assemblies/ServiceAssembly.swift
+@@ -41,5 +41,7 @@ final class ServiceAssembly: Assembly {
+         container.register(TelemetryAttestor.self) { r in TelemetryAttestor(resolver: r) }
+             .inObjectScope(.container)
+         container.register(LogExport.self) { r in LogExport(resolver: r) }
++        container.register(WhoopService.self) { r in WhoopService(resolver: r) }
++            .inObjectScope(.container)
+     }
+ }
+diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+index 82b430602..231662d9c 100644
+--- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
++++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
+@@ -242,8 +242,11 @@ extension Home {
+                         BluetoothRequiredView()
+                     } else {
+                         HStack(alignment: .center, spacing: 0) {
+-                            pumpView
+-                                .frame(maxWidth: .infinity, alignment: .leading)
++                            VStack(alignment: .leading, spacing: 4) {
++                                pumpView
++                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
++                            }
++                            .frame(maxWidth: .infinity, alignment: .leading)
+ 
+                             glucoseView
+                                 .frame(width: 130)
+diff --git a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
+index e9d10682f..7cd57f073 100644
+--- a/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
++++ b/Trio/Sources/Modules/Settings/View/SettingsRootView.swift
+@@ -279,6 +279,12 @@ extension Settings {
+                     )
+                     .listRowBackground(Color.chart)
+ 
++                    Section(
++                        header: Text("WHOOP"),
++                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
++                    )
++                    .listRowBackground(Color.chart)
++
+                     Section(
+                         content: {
+                             NavigationLink(destination: ReportProblemView(state: state)) {
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopService.swift b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
 new file mode 100644
-index 0000000..61f7922
+index 000000000..395ffc023
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopService.swift
-@@ -0,0 +1,1292 @@
+@@ -0,0 +1,1325 @@
 +import Combine
 +import CoreBluetooth
 +import CoreData
@@ -2102,17 +2144,26 @@ index 0000000..61f7922
 +
 +    /// Another Trio on the same Nightscout can import temp targets and run them on a real pump.
 +    static func lock(hasSimulatedPump: Bool, uploadsToNightscout: Bool) -> String? {
-+        guard hasSimulatedPump else { return "Insulin is unchanged. WHOOP only works with the Pump Simulator." }
-+        guard !uploadsToNightscout else {
-+            return "Insulin is unchanged. Turn off Nightscout upload first, so a real Trio cannot pick this up."
-+        }
-+        return nil
++        WhoopGymLock.reason(hasSimulatedPump: hasSimulatedPump, uploadsToNightscout: uploadsToNightscout)
 +    }
 +
 +    /// True once a real pump is connected. A pump that has not loaded yet does not count.
 +    func hasRealPump() -> Bool {
 +        guard let pump = resolver.resolve(DeviceDataManager.self)?.pumpManager else { return false }
 +        return !(pump is MockPumpManager)
++    }
++
++    /// Why a determination must not be enacted while our target is running. See `WhoopGymLock`.
++    static func enactmentBlockReason(
++        gymRunning: Bool,
++        hasSimulatedPump: Bool,
++        uploadsToNightscout: Bool
++    ) -> String? {
++        WhoopGymLock.enactmentBlockReason(
++            gymRunning: gymRunning,
++            hasSimulatedPump: hasSimulatedPump,
++            uploadsToNightscout: uploadsToNightscout
++        )
 +    }
 +
 +    /// Reads Core Data, because Trio writes its temp target file a moment after a change.
@@ -2420,21 +2471,27 @@ index 0000000..61f7922
 +                content.body = "Check Bluetooth and Heart Rate Broadcast. Mark-e will keep trying."
 +                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
 +                diagnostics.record(.outageAlertScheduled, detail: "Scheduled outage alert", elapsedSeconds: delay, at: now)
-+                center.add(UNNotificationRequest(identifier: Self.outageID, content: content, trigger: trigger)) { [weak self] error in
-+                    guard error != nil else { return }
-+                    DispatchQueue.main.async {
-+                        guard let self, self.outage.scheduledFor != nil else { return }
-+                        self.defaults.removeObject(forKey: Self.outageID)
-+                        self.outage = WhoopOutage()
-+                        self.diagnostics.record(.outageAlertFailed, detail: "Could not schedule outage alert", at: Date())
-+                        self.recordReconnect("Could not schedule the WHOOP outage alert.")
++                center
++                    .add(UNNotificationRequest(
++                        identifier: Self.outageID,
++                        content: content,
++                        trigger: trigger
++                    )) { [weak self] error in
++                        guard error != nil else { return }
++                        DispatchQueue.main.async {
++                            guard let self, self.outage.scheduledFor != nil else { return }
++                            self.defaults.removeObject(forKey: Self.outageID)
++                            self.outage = WhoopOutage()
++                            self.diagnostics.record(.outageAlertFailed, detail: "Could not schedule outage alert", at: Date())
++                            self.recordReconnect("Could not schedule the WHOOP outage alert.")
++                        }
 +                    }
-+                }
 +            }
 +        }
 +        // Re-discover a silent service without starting a second connection or polling a healthy strap.
 +        guard monitoring, bluetoothAvailability == .poweredOn, !isScanning,
-+              connected?.state == .connected, isStale else {
++              connected?.state == .connected, isStale
++        else {
 +            retryTimer?.invalidate()
 +            retryTimer = nil
 +            retryDelay = 5
@@ -2449,7 +2506,12 @@ index 0000000..61f7922
 +                  device.state == .connected, !self.connectivity().isFresh else { return }
 +            let usedDelay = self.retryDelay
 +            self.retryDelay = min(120, self.retryDelay * 2)
-+            self.diagnostics.record(.discoveryRetry, detail: "Silent link service rediscovery", elapsedSeconds: usedDelay, at: Date())
++            self.diagnostics.record(
++                .discoveryRetry,
++                detail: "Silent link service rediscovery",
++                elapsedSeconds: usedDelay,
++                at: Date()
++            )
 +            device.discoverServices(Self.services)
 +            self.syncFreshness()
 +        }
@@ -2684,10 +2746,18 @@ index 0000000..61f7922
 +                running = try await gym.running()
 +                guard let running, running.isWhoopGym else { return }
 +                after = try await determination(after: running.start)
-+                if gym.hasRealPump() {
++                // Ask the whole lock, not just the pump: turning Nightscout upload on while the
++                // target runs used to leave it running, where another Trio could import it.
++                if let reason = gym.lock() {
 +                    try await gym.cancel()
 +                    self.running = nil
-+                    note = "A real pump is connected, so WHOOP Gym was cancelled."
++                    note = reason + " WHOOP Gym was cancelled."
++                    recordDelivery(WhoopDeliveryReceipt(
++                        action: "gym_cancel",
++                        stage: .blocked,
++                        targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
++                        detail: reason
++                    ))
 +                }
 +            } catch {
 +                note = error.localizedDescription
@@ -2836,7 +2906,12 @@ index 0000000..61f7922
 +            if let since = awaitingFirstSampleSince {
 +                awaitingFirstSampleSince = nil
 +                let latency = max(0, date.timeIntervalSince(since))
-+                diagnostics.record(.firstFreshReading, detail: "First fresh sample after connect", elapsedSeconds: latency, at: date)
++                diagnostics.record(
++                    .firstFreshReading,
++                    detail: "First fresh sample after connect",
++                    elapsedSeconds: latency,
++                    at: date
++                )
 +            }
 +            diagnostics.noteBeatIntervals(!reading.beatSeconds.isEmpty, at: date)
 +        }
@@ -3341,12 +3416,12 @@ index 0000000..61f7922
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 0000000..fabcbac
+index 000000000..3825d1d10
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
-@@ -0,0 +1,670 @@
-+import UniformTypeIdentifiers
+@@ -0,0 +1,682 @@
 +import SwiftUI
++import UniformTypeIdentifiers
 +
 +struct WhoopTesterView: View {
 +    @ObservedObject var service: WhoopService
@@ -3523,7 +3598,10 @@ index 0000000..fabcbac
 +            LabeledContent("Bluetooth profile", value: service.profile)
 +            LabeledContent("Recorded link gaps", value: "\(service.diagnostics.gapCount)")
 +            if let latency = service.diagnostics.latestReconnectLatencySeconds {
-+                LabeledContent("Last reconnect to HR", value: WhoopConnectivity.elapsedDescription(latency).replacingOccurrences(of: " ago", with: ""))
++                LabeledContent(
++                    "Last reconnect to HR",
++                    value: WhoopConnectivity.elapsedDescription(latency).replacingOccurrences(of: " ago", with: "")
++                )
 +            }
 +            if let beats = service.diagnostics.lastObservedBeatIntervals {
 +                LabeledContent("Beat intervals (2A37)", value: beats ? "Present" : "Not sent")
@@ -3653,7 +3731,9 @@ index 0000000..fabcbac
 +            if !recent.isEmpty {
 +                Section(
 +                    header: Text("Recent sessions"),
-+                    footer: Text("Your corrections always win over later WHOOP edits or syncs. Dismissed detections never count as training examples.")
++                    footer: Text(
++                        "Your corrections always win over later WHOOP edits or syncs. Dismissed detections never count as training examples."
++                    )
 +                ) {
 +                    ForEach(recent) { session in
 +                        VStack(alignment: .leading, spacing: 4) {
@@ -3677,7 +3757,8 @@ index 0000000..fabcbac
 +                                    Button("Cardio") { service.correctSession(localID: session.localID, label: .cardio) }
 +                                    Button("Lifting") { service.correctSession(localID: session.localID, label: .lifting) }
 +                                    Button("Walk") { service.correctSession(localID: session.localID, label: .walk) }
-+                                    Button("Dismiss", role: .destructive) { service.correctSession(localID: session.localID, label: .dismissed) }
++                                    Button("Dismiss", role: .destructive) {
++                                        service.correctSession(localID: session.localID, label: .dismissed) }
 +                                }
 +                                .font(.footnote)
 +                            }
@@ -3687,7 +3768,9 @@ index 0000000..fabcbac
 +                                    .foregroundStyle(.orange)
 +                                ForEach(session.candidateWhoopIDs, id: \.self) { candidateID in
 +                                    if let candidate = service.sessionLedger.workoutsByID[candidateID] {
-+                                        Button("Match: \(candidate.sport) (\(candidate.start.formatted(date: .omitted, time: .shortened)))") {
++                                        Button(
++                                            "Match: \(candidate.sport) (\(candidate.start.formatted(date: .omitted, time: .shortened)))"
++                                        ) {
 +                                            service.bindSession(localID: session.localID, to: candidateID)
 +                                        }
 +                                        .font(.caption)
@@ -3930,7 +4013,9 @@ index 0000000..fabcbac
 +        } header: {
 +            Text("Imported history")
 +        } footer: {
-+            Text("Select physiological_cycles.csv or workouts.csv from your WHOOP export. Each file replaces its own history on this phone and stays excluded from backups. Historical scores never control insulin.")
++            Text(
++                "Select physiological_cycles.csv or workouts.csv from your WHOOP export. Each file replaces its own history on this phone and stays excluded from backups. Historical scores never control insulin."
++            )
 +        }
 +        .listRowBackground(Color.chart)
 +        .task { await reload() }
@@ -3941,7 +4026,9 @@ index 0000000..fabcbac
 +            Button("Remove history", role: .destructive) { removeHistory() }
 +            Button("Cancel", role: .cancel) {}
 +        } message: {
-+            Text("This deletes only the imported CSV history stored on this phone. Live readings and therapy settings stay unchanged.")
++            Text(
++                "This deletes only the imported CSV history stored on this phone. Live readings and therapy settings stay unchanged."
++            )
 +        }
 +    }
 +
@@ -4015,12 +4102,46 @@ index 0000000..fabcbac
 +        return value.formatted(.number.precision(.fractionLength(0 ... 1))) + unit
 +    }
 +}
+diff --git a/Trio/Sources/Services/Storage/FileStorage.swift b/Trio/Sources/Services/Storage/FileStorage.swift
+index f73465e32..74416f961 100644
+--- a/Trio/Sources/Services/Storage/FileStorage.swift
++++ b/Trio/Sources/Services/Storage/FileStorage.swift
+@@ -148,21 +148,21 @@ final class BaseFileStorage: FileStorage {
+     }
+ 
+     func append<Value: JSON, T: Equatable>(_ newValues: [Value], to name: String, uniqBy keyPath: KeyPath<Value, T>) {
+-        if let value = retrieve(name, as: Value.self) {
+-            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
+-                save(newValues, as: name)
+-                return
+-            }
+-            append(newValues, to: name)
+-        } else if var values = retrieve(name, as: [Value].self) {
++        if var values = retrieve(name, as: [Value].self) {
+             for newValue in newValues {
+                 if let index = values.firstIndex(where: { $0[keyPath: keyPath] == newValue[keyPath: keyPath] }) {
+                     values[index] = newValue
+                 } else {
+                     values.append(newValue)
+                 }
+-                save(values, as: name)
+             }
++            save(values, as: name)
++        } else if let value = retrieve(name, as: Value.self) {
++            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
++                save(newValues, as: name)
++                return
++            }
++            append(newValues, to: name)
+         } else {
+             save(newValues, as: name)
+         }
 diff --git a/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
 new file mode 100644
-index 0000000..9296fe6
+index 000000000..e83840c6c
 --- /dev/null
 +++ b/TrioTests/OpenAPSSwiftTests/Parity/WhoopReplayTests.swift
-@@ -0,0 +1,775 @@
+@@ -0,0 +1,883 @@
 +import Foundation
 +import Testing
 +@testable import Trio
@@ -4074,7 +4195,8 @@ index 0000000..9296fe6
 +
 +    @Test func whoopExportRoundTrip() throws {
 +        var archive = WhoopArchive()
-+        let header = "Cycle timezone,Cycle start time,Recovery score %,Heart rate variability (ms),Resting heart rate (bpm),Day Strain,Asleep duration (min)"
++        let header =
++            "Cycle timezone,Cycle start time,Recovery score %,Heart rate variability (ms),Resting heart rate (bpm),Day Strain,Asleep duration (min)"
 +        let row = "UTC-05:00,2026-12-20 07:00:00,81,65,54,,430"
 +        let data = Data(("\u{feff}" + header + "\r\n" + row).utf8)
 +        try archive.load(data)
@@ -4085,7 +4207,8 @@ index 0000000..9296fe6
 +        #expect(archive.latest?.start == ISO8601DateFormatter().date(from: "2026-12-20T12:00:00Z"))
 +        #expect(throws: WhoopArchive.ImportError.self) { try archive.load(Data((header + "\n" + row + "\n" + row).utf8)) }
 +        #expect(archive.cycles.count == 1)
-+        let session = "Workout start time,Workout end time,Cycle timezone,Activity name,Activity Strain\n2026-12-21 12:00:00,2026-12-21 13:00:00,UTCZ,\"Run, easy\",8.2"
++        let session =
++            "Workout start time,Workout end time,Cycle timezone,Activity name,Activity Strain\n2026-12-21 12:00:00,2026-12-21 13:00:00,UTCZ,\"Run, easy\",8.2"
 +        try archive.load(Data(session.utf8))
 +        let restored = try JSONDecoder().decode(WhoopArchive.self, from: JSONEncoder().encode(archive))
 +        #expect(restored.workouts.first?.sport == "Run, easy")
@@ -4113,7 +4236,8 @@ index 0000000..9296fe6
 +        let badURL = dir.appendingPathComponent("bad.csv")
 +        let hugeURL = dir.appendingPathComponent("huge.csv")
 +
-+        let cyclesHeader = "Cycle timezone,Cycle start time,Recovery score %,Heart rate variability (ms),Resting heart rate (bpm),Day Strain,Asleep duration (min)"
++        let cyclesHeader =
++            "Cycle timezone,Cycle start time,Recovery score %,Heart rate variability (ms),Resting heart rate (bpm),Day Strain,Asleep duration (min)"
 +        let cyclesRows = (1 ... 9).map { day in
 +            let dayText = String(format: "%02d", day)
 +            return "UTC-05:00,2026-12-\(dayText) 07:00:00,\(60 + day),\(50 + day),52,11.2,420"
@@ -4293,14 +4417,39 @@ index 0000000..9296fe6
 +        // W5 pre-enactment gate blocks WHOOP-scaled determinations if pump/upload/algorithm flipped mid-loop.
 +        var okPrefs = Preferences()
 +        okPrefs.useNewFormula = false
-+        #expect(WhoopInsulinScale.enactmentBlockReason(usedWhoopScale: false, hasSimulatedPump: false, uploadsToNightscout: true, preferences: nil) == nil)
-+        #expect(WhoopInsulinScale.enactmentBlockReason(usedWhoopScale: true, hasSimulatedPump: true, uploadsToNightscout: false, preferences: okPrefs) == nil)
-+        #expect(WhoopInsulinScale.enactmentBlockReason(usedWhoopScale: true, hasSimulatedPump: false, uploadsToNightscout: false, preferences: okPrefs) != nil)
-+        #expect(WhoopInsulinScale.enactmentBlockReason(usedWhoopScale: true, hasSimulatedPump: true, uploadsToNightscout: true, preferences: okPrefs) != nil)
++        #expect(WhoopInsulinScale.enactmentBlockReason(
++            usedWhoopScale: false,
++            hasSimulatedPump: false,
++            uploadsToNightscout: true,
++            preferences: nil
++        ) == nil)
++        #expect(WhoopInsulinScale.enactmentBlockReason(
++            usedWhoopScale: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: false,
++            preferences: okPrefs
++        ) == nil)
++        #expect(WhoopInsulinScale.enactmentBlockReason(
++            usedWhoopScale: true,
++            hasSimulatedPump: false,
++            uploadsToNightscout: false,
++            preferences: okPrefs
++        ) != nil)
++        #expect(WhoopInsulinScale.enactmentBlockReason(
++            usedWhoopScale: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: true,
++            preferences: okPrefs
++        ) != nil)
 +        var logPrefs = Preferences()
 +        logPrefs.useNewFormula = true
 +        logPrefs.sigmoid = false
-+        #expect(WhoopInsulinScale.enactmentBlockReason(usedWhoopScale: true, hasSimulatedPump: true, uploadsToNightscout: false, preferences: logPrefs) != nil)
++        #expect(WhoopInsulinScale.enactmentBlockReason(
++            usedWhoopScale: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: false,
++            preferences: logPrefs
++        ) != nil)
 +    }
 +
 +    @Test func workout() {
@@ -4433,7 +4582,11 @@ index 0000000..9296fe6
 +
 +        // Lifting followed by cardio (distinct detections matching distinct WHOOP workouts).
 +        let liftLocal = ledger.recordDetection(start: t0, end: t0.addingTimeInterval(3000), label: .lifting)
-+        let cardioLocal = ledger.recordDetection(start: t0.addingTimeInterval(3600), end: t0.addingTimeInterval(6000), label: .cardio)
++        let cardioLocal = ledger.recordDetection(
++            start: t0.addingTimeInterval(3600),
++            end: t0.addingTimeInterval(6000),
++            label: .cardio
++        )
 +
 +        // Walk (WHOOP-only, missed locally -> appears in missedWorkouts).
 +        let walk = WhoopWorkoutRecord(
@@ -4442,21 +4595,35 @@ index 0000000..9296fe6
 +        )
 +
 +        // Unexplained high HR (local detection with no WHOOP match -> falseDetections).
-+        let unexplained = ledger.recordDetection(start: t0.addingTimeInterval(20000), end: t0.addingTimeInterval(21200), label: .unknown)
++        let unexplained = ledger.recordDetection(
++            start: t0.addingTimeInterval(20000),
++            end: t0.addingTimeInterval(21200),
++            label: .unknown
++        )
 +
 +        // Dismissed detection overlapping a WHOOP workout -> zero training examples!
-+        let dismissedLocal = ledger.recordDetection(start: t0.addingTimeInterval(30000), end: t0.addingTimeInterval(31800), label: .cardio)
++        let dismissedLocal = ledger.recordDetection(
++            start: t0.addingTimeInterval(30000),
++            end: t0.addingTimeInterval(31800),
++            label: .cardio
++        )
 +        ledger.applyCorrection(localID: dismissedLocal, label: .dismissed, at: t0.addingTimeInterval(30600))
 +        let dismissedWorkout = WhoopWorkoutRecord(
 +            whoopID: "dismissed-1", start: t0.addingTimeInterval(30000), end: t0.addingTimeInterval(31800),
-+            sport: "Functional Fitness", strain: 9.0, updatedAt: t0.addingTimeInterval(32000), firstSeenAt: t0.addingTimeInterval(32000)
++            sport: "Functional Fitness", strain: 9.0, updatedAt: t0.addingTimeInterval(32000),
++            firstSeenAt: t0.addingTimeInterval(32000)
 +        )
 +
 +        // Ambiguous overlapping pair: one long local detection overlapping two WHOOP workouts -> stays ambiguous, no double count!
-+        let ambigLocal = ledger.recordDetection(start: t0.addingTimeInterval(40000), end: t0.addingTimeInterval(47200), label: .cardio)
++        let ambigLocal = ledger.recordDetection(
++            start: t0.addingTimeInterval(40000),
++            end: t0.addingTimeInterval(47200),
++            label: .cardio
++        )
 +        let overlapA = WhoopWorkoutRecord(
 +            whoopID: "overlap-a", start: t0.addingTimeInterval(40000), end: t0.addingTimeInterval(43600),
-+            sport: "Weightlifting", strain: 8.0, updatedAt: t0.addingTimeInterval(48000), firstSeenAt: t0.addingTimeInterval(48000)
++            sport: "Weightlifting", strain: 8.0, updatedAt: t0.addingTimeInterval(48000),
++            firstSeenAt: t0.addingTimeInterval(48000)
 +        )
 +        let overlapB = WhoopWorkoutRecord(
 +            whoopID: "overlap-b", start: t0.addingTimeInterval(43600), end: t0.addingTimeInterval(47200),
@@ -4466,7 +4633,8 @@ index 0000000..9296fe6
 +        // Deleted WHOOP-only workout -> zero examples and not counted as missed.
 +        let ghostWorkout = WhoopWorkoutRecord(
 +            whoopID: "ghost-1", start: t0.addingTimeInterval(50000), end: t0.addingTimeInterval(51800),
-+            sport: "Cycling", strain: 7.0, updatedAt: t0.addingTimeInterval(52000), firstSeenAt: t0.addingTimeInterval(52000), deleted: true
++            sport: "Cycling", strain: 7.0, updatedAt: t0.addingTimeInterval(52000), firstSeenAt: t0.addingTimeInterval(52000),
++            deleted: true
 +        )
 +
 +        let liftWorkout = WhoopWorkoutRecord(
@@ -4526,11 +4694,18 @@ index 0000000..9296fe6
 +// MARK: - W4 Offline Forecast Comparison Harness (test-only; never ships in app logic)
 +
 +private enum W4Subgroup: String, CaseIterable {
-+    case lifting, cardio, mixed, rest
++    case lifting
++    case cardio
++    case mixed
++    case rest
 +}
 +
 +private enum W4Arm: String, CaseIterable {
-+    case standardTrio, currentMarkE, exerciseOnly, dailyContextOnly, combined
++    case standardTrio
++    case currentMarkE
++    case exerciseOnly
++    case dailyContextOnly
++    case combined
 +}
 +
 +private struct W4ContextSignal: Equatable {
@@ -4568,7 +4743,11 @@ index 0000000..9296fe6
 +    }
 +
 +    /// Splits sorted windows chronologically while keeping overlapping workout follow-ups inside the same block.
-+    static func temporalSplit(_ windows: [W4Window], trainFraction: Double = 0.6, valFraction: Double = 0.2) -> (train: [W4Window], val: [W4Window], test: [W4Window]) {
++    static func temporalSplit(
++        _ windows: [W4Window],
++        trainFraction: Double = 0.6,
++        valFraction: Double = 0.2
++    ) -> (train: [W4Window], val: [W4Window], test: [W4Window]) {
 +        let sorted = windows.sorted { $0.predictionTime < $1.predictionTime }
 +        guard sorted.count >= 3 else { return (sorted, [], []) }
 +        var trainEnd = max(1, Int(Double(sorted.count) * trainFraction))
@@ -4612,7 +4791,12 @@ index 0000000..9296fe6
 +    }
 +
 +    /// Promotes a candidate only if overall MAE improves with zero extra missed lows and no subgroup regression.
-+    static func shouldPromote(candidate: W4Arm, over baseline: W4Arm, on test: [W4Window], maxSubgroupRegression: Double = 0.5) -> Bool {
++    static func shouldPromote(
++        candidate: W4Arm,
++        over baseline: W4Arm,
++        on test: [W4Window],
++        maxSubgroupRegression: Double = 0.5
++    ) -> Bool {
 +        guard let cAll = metrics(for: test, arm: candidate),
 +              let bAll = metrics(for: test, arm: baseline),
 +              cAll.mae < bAll.mae,
@@ -4678,19 +4862,19 @@ index 0000000..9296fe6
 +                signals: []
 +            ),
 +            W4Window(
-+                id: "lifting-rise", predictionTime: t0.addingTimeInterval(86400), followUpEnd: t0.addingTimeInterval(108000),
++                id: "lifting-rise", predictionTime: t0.addingTimeInterval(86400), followUpEnd: t0.addingTimeInterval(108_000),
 +                subgroup: .lifting, actualGlucose: 165,
 +                predictions: [.standardTrio: 145, .currentMarkE: 150, .exerciseOnly: 160, .dailyContextOnly: 132, .combined: 159],
 +                signals: []
 +            ),
 +            W4Window(
-+                id: "mixed-drop", predictionTime: t0.addingTimeInterval(172800), followUpEnd: t0.addingTimeInterval(194400),
++                id: "mixed-drop", predictionTime: t0.addingTimeInterval(172_800), followUpEnd: t0.addingTimeInterval(194_400),
 +                subgroup: .mixed, actualGlucose: 68,
 +                predictions: [.standardTrio: 80, .currentMarkE: 76, .exerciseOnly: 69, .dailyContextOnly: 84, .combined: 71],
 +                signals: []
 +            ),
 +            W4Window(
-+                id: "rest-stable", predictionTime: t0.addingTimeInterval(259200), followUpEnd: t0.addingTimeInterval(280800),
++                id: "rest-stable", predictionTime: t0.addingTimeInterval(259_200), followUpEnd: t0.addingTimeInterval(280_800),
 +                subgroup: .rest, actualGlucose: 112,
 +                predictions: [.standardTrio: 114, .currentMarkE: 114, .exerciseOnly: 114, .dailyContextOnly: 109, .combined: 113],
 +                signals: []
@@ -4760,7 +4944,10 @@ index 0000000..9296fe6
 +        let now = Date(timeIntervalSince1970: 1_800_000_000)
 +        let window = WhoopAPIV2.syncWindow(now: now)
 +        #expect(window.end.timeIntervalSince(window.start) == 72 * 3600)
-+        let url = try #require(WhoopAPIV2.collectionURL(path: "v2/activity/workout", start: window.start, end: window.end, nextToken: "abc"))
++        let url = try #require(
++            WhoopAPIV2
++                .collectionURL(path: "v2/activity/workout", start: window.start, end: window.end, nextToken: "abc")
++        )
 +        #expect(url.absoluteString.contains("nextToken=abc"))
 +    }
 +
@@ -4796,12 +4983,54 @@ index 0000000..9296fe6
 +        #endif
 +    }
 +}
++
++@Suite("WHOOP Gym safety lock") struct WhoopGymLockTests {
++    @Test("Insulin is locked without a simulated pump, or with Nightscout upload on")  func lockCoversBothCauses() {
++        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: false) == nil)
++        #expect(WhoopGymLock.reason(hasSimulatedPump: false, uploadsToNightscout: false) != nil)
++        #expect(WhoopGymLock.reason(hasSimulatedPump: true, uploadsToNightscout: true) != nil)
++        #expect(WhoopGymLock.reason(hasSimulatedPump: false, uploadsToNightscout: true) != nil)
++    }
++
++    @Test(
++        "A running Gym target is blocked at enactment once the pump or upload changes"
++    )  func enactmentIsBlockedWhileTheTargetRuns() {
++        // Nothing of ours running: an ordinary Trio loop must never be blocked.
++        #expect(WhoopGymLock.enactmentBlockReason(
++            gymRunning: false,
++            hasSimulatedPump: false,
++            uploadsToNightscout: true
++        ) == nil)
++        // The one state that may enact: our target, simulated pump, upload off.
++        #expect(WhoopGymLock.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: false
++        ) == nil)
++        // A real pump appeared while the target was still running.
++        #expect(WhoopGymLock.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: false,
++            uploadsToNightscout: false
++        ) != nil)
++        // Upload switched on mid-target: the gap this suite was written for.
++        let uploadOn = WhoopGymLock.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: true
++        )
++        #expect(uploadOn != nil)
++        // The text reaches the loop warning and the delivery receipt, so it must name the cause.
++        #expect(uploadOn?.contains("blocked before enactment") == true)
++        #expect(uploadOn?.contains("Nightscout") == true)
++    }
++}
 diff --git a/TrioTests/WhoopServiceTests.swift b/TrioTests/WhoopServiceTests.swift
 new file mode 100644
-index 0000000..8d45a54
+index 000000000..78a43cdf0
 --- /dev/null
 +++ b/TrioTests/WhoopServiceTests.swift
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,915 @@
 +import CoreData
 +import Foundation
 +import LoopKit
@@ -5065,6 +5294,41 @@ index 0000000..8d45a54
 +        #expect(WhoopGymTarget.lock(hasSimulatedPump: true, uploadsToNightscout: true) != nil)
 +    }
 +
++    @Test("A running Gym target is blocked at enactment once the pump or upload changes")  func testGymEnactmentBlockReason() {
++        // Nothing running: ordinary Trio loops must be untouched.
++        #expect(WhoopGymTarget.enactmentBlockReason(
++            gymRunning: false,
++            hasSimulatedPump: false,
++            uploadsToNightscout: true
++        ) == nil)
++        // Running on the simulator with upload off: the only state that may enact.
++        #expect(WhoopGymTarget.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: false
++        ) == nil)
++        // A real pump appeared while the target was running.
++        #expect(WhoopGymTarget.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: false,
++            uploadsToNightscout: false
++        ) != nil)
++        // Upload switched on while the target was running: the gap this test was added for.
++        #expect(WhoopGymTarget.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: true
++        ) != nil)
++        // The reason must name the cause, because it reaches the loop warning and the receipt.
++        let reason = WhoopGymTarget.enactmentBlockReason(
++            gymRunning: true,
++            hasSimulatedPump: true,
++            uploadsToNightscout: true
++        )
++        #expect(reason?.contains("blocked before enactment") == true)
++        #expect(reason?.contains("Nightscout") == true)
++    }
++
 +    @Test("Lifting or Neither undoes only the Gym this question started") func testUndo() {
 +        let later = start.addingTimeInterval(5)
 +        #expect(WhoopService.undoesGym(answer: .lifting, asked: start, gymStart: later))
@@ -5165,7 +5429,8 @@ index 0000000..8d45a54
 +            try await gym.start(authorized: { true }) }
 +    }
 +
-+    @Test("WHOOP Gym target and cancellation persist across relaunched contexts") func testGymTargetAndCancelPersistAcrossRelaunch() async throws {
++    @Test("WHOOP Gym target and cancellation persist across relaunched contexts") func testGymTargetAndCancelPersistAcrossRelaunch(
++    ) async throws {
 +        try await gym.start(authorized: { true })
 +        let saved = try #require(try await gym.running())
 +
@@ -5200,7 +5465,9 @@ index 0000000..8d45a54
 +        #expect(remaining == 0)
 +    }
 +
-+    @Test("settings/temptargets.json disk round trip persists active and cancelled targets") func testTempTargetsDiskRoundTripAndCancellation() async throws {
++    @Test(
++        "settings/temptargets.json disk round trip persists active and cancelled targets"
++    ) func testTempTargetsDiskRoundTripAndCancellation() async throws {
 +        let fileStorage = BaseFileStorage()
 +        let original = fileStorage.retrieve(OpenAPS.Settings.tempTargets, as: [TempTarget].self)
 +        defer {
@@ -5269,12 +5536,14 @@ index 0000000..8d45a54
 +        let failed = BolusEnactmentResult.failure(message: "denied", error: PumpManagerError.configuration(nil))
 +        #expect(!failed.isSuccess)
 +        let directUncertain = BolusEnactmentResult.failure(message: "timeout", error: PumpManagerError.uncertainDelivery)
-+        if case .uncertainDelivery = directUncertain { #expect(!directUncertain.isSuccess) } else { Issue.record("Expected uncertainDelivery") }
++        if case .uncertainDelivery = directUncertain { #expect(!directUncertain.isSuccess) }
++        else { Issue.record("Expected uncertainDelivery") }
 +        let wrappedUncertain = BolusEnactmentResult.failure(
 +            message: "wrapped timeout",
 +            error: APSError.pumpError(PumpManagerError.uncertainDelivery)
 +        )
-+        if case .uncertainDelivery = wrappedUncertain { #expect(!wrappedUncertain.isSuccess) } else { Issue.record("Expected wrapped uncertainDelivery") }
++        if case .uncertainDelivery = wrappedUncertain { #expect(!wrappedUncertain.isSuccess) }
++        else { Issue.record("Expected wrapped uncertainDelivery") }
 +    }
 +}
 +
@@ -5307,8 +5576,8 @@ index 0000000..8d45a54
 +        }
 +    }
 +
-+    @Test("BaseCarbsStorage generates delayed FPU rows when fat/protein > 0 even if useFPUconversion is false")
-+    func testStorageIgnoresConversionOffFlagAndGatedDraftMatchesManual() async throws {
++    @Test("BaseCarbsStorage generates delayed FPU rows when fat/protein > 0 even if useFPUconversion is false")  func testStorageIgnoresConversionOffFlagAndGatedDraftMatchesManual(
++    ) async throws {
 +        let settings = resolver.resolve(SettingsManager.self)!
 +        settings.settings.useFPUconversion = false
 +        let now = Date()
@@ -5575,7 +5844,9 @@ index 0000000..8d45a54
 +        #expect(WhoopConnectivity.elapsedDescription(3660) == "1h 1m ago")
 +    }
 +
-+    @Test("W3 session ledger persists across service restart without altering insulin state") func testSessionLedgerPersistenceAndNoDosing() throws {
++    @Test(
++        "W3 session ledger persists across service restart without altering insulin state"
++    ) func testSessionLedgerPersistenceAndNoDosing() throws {
 +        let env = try makeService()
 +        defer { env.defaults.removePersistentDomain(forName: env.suite) }
 +        let service = env.service
@@ -5619,7 +5890,9 @@ index 0000000..8d45a54
 +        #expect(service.diagnostics.lastObservedBeatIntervals == true)
 +    }
 +
-+    @Test("Passive workout detection records into W3 ledger even when insulin is locked") func testPassiveDetectionWithoutPumpSimulator() throws {
++    @Test(
++        "Passive workout detection records into W3 ledger even when insulin is locked"
++    ) func testPassiveDetectionWithoutPumpSimulator() throws {
 +        let env = try makeService()
 +        defer { env.defaults.removePersistentDomain(forName: env.suite) }
 +        let service = env.service
@@ -5638,7 +5911,9 @@ index 0000000..8d45a54
 +        #expect(service.scale == nil)
 +    }
 +
-+    @Test("A 65-second hiccup preserves a qualified session so expiry can finish it cleanly") func testBriefHiccupPreservesQualifiedSession() throws {
++    @Test(
++        "A 65-second hiccup preserves a qualified session so expiry can finish it cleanly"
++    ) func testBriefHiccupPreservesQualifiedSession() throws {
 +        let env = try makeService()
 +        defer { env.defaults.removePersistentDomain(forName: env.suite) }
 +        let service = env.service
