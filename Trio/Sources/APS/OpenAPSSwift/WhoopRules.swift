@@ -42,6 +42,32 @@ struct HeartRateReading: Equatable {
     }
 }
 
+/// A heart rate message `HeartRateReading` refused, kept so a silent strap and an ignored one look different.
+struct WhoopIgnoredMessage: Equatable {
+    enum Reason: String {
+        case offSkin = "Off the skin"
+        case zero = "0 bpm"
+        case unreadable = "Unreadable"
+    }
+
+    let reason: Reason
+    let bytes: String
+
+    init(_ data: Data) {
+        let raw = [UInt8](data)
+        let flags = raw.first ?? 0
+        let bpm = raw.dropFirst().prefix(flags & 0x01 == 0 ? 1 : 2)
+        bytes = raw.map { String(format: "%02X", $0) }.joined(separator: " ")
+        if flags & 0x06 == 0x04 {
+            reason = .offSkin
+        } else if !bpm.isEmpty, bpm.allSatisfy({ $0 == 0 }) {
+            reason = .zero
+        } else {
+            reason = .unreadable
+        }
+    }
+}
+
 // MARK: - Rules
 
 /// Decides when heart rate has been high long enough to ask what the user is doing.

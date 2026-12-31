@@ -586,6 +586,15 @@ import Testing
         #expect(HeartRateReading(Data([0, 90]))?.bpm == 90)
     }
 
+    @Test func ignoredHeartRateMessageSaysWhy() {
+        #expect(WhoopIgnoredMessage(Data([0x04, 72])).reason == .offSkin)
+        #expect(WhoopIgnoredMessage(Data([0x00, 0])).reason == .zero)
+        #expect(WhoopIgnoredMessage(Data([0x01, 0, 0])).reason == .zero)
+        #expect(WhoopIgnoredMessage(Data([0x10, 75])).reason == .unreadable)
+        #expect(WhoopIgnoredMessage(Data()).reason == .unreadable)
+        #expect(WhoopIgnoredMessage(Data([0x10, 0x4B])).bytes == "10 4B")
+    }
+
     @Test func sessionLedgerCorrectionSurvivesRestartResyncEditAndDelete() throws {
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         var ledger = WhoopSessionLedger()

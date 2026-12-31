@@ -974,6 +974,71 @@ import Testing
         #expect(service.diagnostics.lastObservedBeatIntervals == true)
     }
 
+    @Test("An ignored message is kept for diagnosis, and a good one clears it") func testIgnoredMessage() throws {
+        let env = try makeService()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let service = env.service
+        service.applyBluetoothAvailability(.poweredOn, at: start)
+        service.handleConnected(at: start)
+        service.handleHeartRateMessage(Data([0x00, 0]), at: start)
+        #expect(service.ignoredMessage?.reason == .zero)
+        #expect(service.heartRate == nil)
+        #expect(service.lastValidReadingAt == nil)
+        service.handleHeartRateMessage(Data([0x00, 72]), at: start)
+        #expect(service.ignoredMessage == nil)
+        #expect(service.heartRate == 72)
+    }
+
+    @Test("A strap that never sends a reading keeps one alert start across rejoins and relaunch") func testSilentSince() throws {
+        let env = try makeService()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let service = env.service
+        service.applyBluetoothAvailability(.poweredOn, at: start)
+        #expect(service.silentSince == nil)
+        service.handleConnected(at: start)
+        service.handleDisconnected(errorDescription: nil, willRetry: true, at: start.addingTimeInterval(900))
+        service.handleConnected(at: start.addingTimeInterval(901))
+        #expect(service.silentSince == start)
+
+        let relaunched = WhoopService(resolver: Assembler([]).resolver, defaults: env.defaults)
+        #expect(relaunched.silentSince == start)
+        relaunched.forget()
+        #expect(relaunched.silentSince == nil)
+    }
+
+    @Test("Retry holds one steady message, counts no link gap, then reports the result") func testRetryOutcome() throws {
+        let env = try makeService()
+        defer { env.defaults.removePersistentDomain(forName: env.suite) }
+        let service = env.service
+        service.applyBluetoothAvailability(.poweredOn, at: start)
+        service.handleConnected(at: start)
+        func relink() {
+            service.beginRetry(at: start)
+            let message = service.lastReconnectResult?.message
+            service.handleDisconnected(errorDescription: nil, willRetry: true, at: start)
+            service.handleConnected(at: start)
+            service.handleHeartRateUpdates(.enabled, at: start)
+            #expect(service.lastReconnectResult?.message == message)
+            #expect(service.isRetrying)
+        }
+
+        relink()
+        service.finishRetry(at: start)
+        #expect(!service.isRetrying)
+        #expect(service.lastReconnectResult?.message == "Reconnected, but the strap is sending no heart rate.")
+
+        relink()
+        service.handleReading(HeartRateReading(bpm: 72), at: start)
+        #expect(!service.isRetrying)
+        #expect(service.lastReconnectResult?.message == "Heart rate is back.")
+
+        service.beginRetry(at: start)
+        service.applyBluetoothAvailability(.poweredOff, at: start)
+        #expect(!service.isRetrying)
+        #expect(service.lastReconnectResult?.message == "Bluetooth turned off.")
+        #expect(service.diagnostics.gapCount == 0)
+    }
+
     @Test(
         "Passive workout detection records into W3 ledger even when insulin is locked"
     ) func testPassiveDetectionWithoutPumpSimulator() throws {
