@@ -283,9 +283,9 @@ struct WhoopTesterView: View {
                 // A cut that only reacts to a finished workout cannot take back insulin already given.
                 Button("Gym in about an hour") { service.startEarlyGym() }.disabled(service.isBusy)
             }
-            if let scale = service.scale {
+            if let scale = service.scale, Date() < scale.fadeEnd {
                 LabeledContent("Experimental profile scale") {
-                    Text("\(service.percentNow)% requested until ") + Text(scale.end, style: .time)
+                    Text("\(service.percentNow)% requested until ") + Text(scale.fadeEnd, style: .time)
                 }
                 Text(scale.reason).font(.footnote).foregroundStyle(.secondary)
             }
@@ -534,12 +534,12 @@ struct WhoopHomeButton: View {
 
     /// Whether WHOOP is holding insulin back right now, in a few words, or nil when it is not.
     /// Heart rate alone never said this, so the only way to tell was to open the screen.
-    private var affectingInsulin: String? {
-        if let running = service.running, running.isWhoopGym {
+    static func affectingInsulin(running: WhoopGymTarget.Running?, scale: WhoopInsulinScale?, now: Date) -> String? {
+        if let running, running.isWhoopGym, now < running.end {
             return running.isEarlyGym ? "target, early" : "target"
         }
-        if let scale = service.scale, scale.percent < WhoopInsulinScale.highest, now < scale.end {
-            return "\(WhoopInsulinScale.highest - scale.percent)% less"
+        if let cut = scale.map({ WhoopInsulinScale.highest - $0.percent(at: now) }), cut > 0 {
+            return "\(cut)% less"
         }
         return nil
     }
@@ -596,7 +596,7 @@ struct WhoopHomeButton: View {
     var body: some View {
         let current = snapshot
         let asking = service.questionAsked != nil
-        let cutting = affectingInsulin
+        let cutting = Self.affectingInsulin(running: service.running, scale: service.scale, now: now)
         Button { isPresented = true } label: {
             HStack(spacing: 4) {
                 HStack(spacing: 4) {

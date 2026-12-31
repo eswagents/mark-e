@@ -989,6 +989,23 @@ import Testing
         #expect(service.heartRate == 72)
     }
 
+    @Test("The Home badge shows the cut running now, and nothing once it or the target has ended") func testBadgeInsulin() {
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: start, reason: "test")
+        func badge(_ hours: Double, _ running: WhoopGymTarget.Running? = nil) -> String? {
+            WhoopHomeButton.affectingInsulin(running: running, scale: scale, now: start.addingTimeInterval(hours * 3600))
+        }
+        #expect(badge(1) == "20% less")
+        #expect(badge(2.25) == "10% less")
+        #expect(badge(3) == nil)
+        #expect(badge(5) == nil)
+
+        let gym = WhoopGymTarget.Running(
+            name: WhoopGymTarget.name, target: 130, start: start, end: start.addingTimeInterval(4 * 3600)
+        )
+        #expect(badge(3.5, gym) == "target")
+        #expect(badge(4, gym) == nil)
+    }
+
     @Test("A strap that never sends a reading keeps one alert start across rejoins and relaunch") func testSilentSince() throws {
         let env = try makeService()
         defer { env.defaults.removePersistentDomain(forName: env.suite) }
