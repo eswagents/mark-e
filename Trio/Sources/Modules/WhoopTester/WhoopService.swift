@@ -555,6 +555,12 @@ final class WhoopService: NSObject, ObservableObject {
             pendingSessionLabel = nil
             save(copy)
         }
+        // The master switch comes before every other check: off means no cut is even considered.
+        // The session is still recorded above, so the ledger stays complete while WHOOP is off.
+        guard adjustmentsEnabled else {
+            note = "WHOOP is off, so this workout changed no insulin."
+            return
+        }
         guard insulinLock == nil else { return }
         // What the session was, and whether it follows another, decides how much of the learned cut
         // applies. His own replay found isolated walks carried no extra risk, so they get none.
@@ -895,6 +901,43 @@ final class WhoopService: NSObject, ObservableObject {
                     detail: error.localizedDescription
                 ))
                 throw error
+            }
+        }
+    }
+
+    /// Evan's master switch. Off means WHOOP changes no insulin at all.
+    ///
+    /// Turning it off does not merely stop the next cut: it throws away the stored one, so the
+    /// algorithm is back to normal insulin on its next loop, and cancels a WHOOP Gym target if
+    /// one is running, because a target keeps shaping every dose while it lasts. The algorithm
+    /// also reads the switch itself, in `WhoopInsulinScale.current`, so insulin returns to
+    /// normal even if this cleanup fails or the app is killed midway.
+    var adjustmentsEnabled: Bool {
+        get { WhoopInsulinScale.adjustmentsEnabled(defaults) }
+        set {
+            guard newValue != adjustmentsEnabled else { return }
+            objectWillChange.send()
+            defaults.set(newValue, forKey: WhoopInsulinScale.enabledKey)
+            recordDelivery(WhoopDeliveryReceipt(
+                action: newValue ? "switch_on" : "switch_off",
+                stage: newValue ? .requested : .cancelled,
+                detail: newValue
+                    ? "WHOOP was allowed to change insulin again."
+                    : "WHOOP was switched off. Insulin is back to normal."
+            ))
+            guard !newValue else { return }
+            save(nil)
+            note = "WHOOP is off. Insulin is back to normal."
+            Task { @MainActor in
+                if (try? await self.gym.running())?.isWhoopGym == true {
+                    try? await self.gym.cancel()
+                    self.recordDelivery(WhoopDeliveryReceipt(
+                        action: "gym_cancel",
+                        stage: .cancelled,
+                        detail: "WHOOP Gym target cancelled because WHOOP was switched off."
+                    ))
+                }
+                self.refresh()
             }
         }
     }

@@ -611,7 +611,20 @@ struct WhoopInsulinScale: Codable, Equatable {
     /// The algorithm runs where the pump and settings cannot be read, so it trusts nothing by itself:
     /// without a fresh confirmation from `WhoopService` it returns 100 and insulin is untouched.
     /// A stored cut therefore survives a restart but stays asleep until the service confirms again.
+    /// Evan's master switch: whether WHOOP may change insulin at all.
+    static let enabledKey = "whoop.adjustmentsEnabled"
+
+    /// Whether WHOOP is allowed to change insulin.
+    ///
+    /// Read by the algorithm itself, not only by the app, so that turning it off stops a cut
+    /// that is already stored and running rather than only preventing the next one. Absent
+    /// means on, so an existing install behaves as before after an update.
+    static func adjustmentsEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: enabledKey) == nil || defaults.bool(forKey: enabledKey)
+    }
+
     static func current(_ defaults: UserDefaults = .standard, now: Date = Date()) -> Int {
+        guard adjustmentsEnabled(defaults) else { return 100 }
         guard let confirmed = defaults.object(forKey: confirmedKey) as? Date,
               now.timeIntervalSince(confirmed) < confirmedWithin,
               now >= confirmed,

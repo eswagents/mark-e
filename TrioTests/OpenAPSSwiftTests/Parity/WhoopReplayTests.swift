@@ -262,6 +262,36 @@ import Testing
         #expect(changed > 0)
     }
 
+    // MARK: - The kill switch
+
+    /// Turning WHOOP off has to stop a cut that is already stored and running, not merely
+    /// prevent the next one, so the algorithm reads the switch itself rather than trusting the
+    /// app to have cleared things up.
+    @Test("Turning WHOOP off returns insulin to normal immediately, even mid-cut") func killSwitchStopsARunningCut() throws {
+        let name = "whoop.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let now = Date(timeIntervalSince1970: 1_767_000_000)
+        let scale = WhoopInsulinScale(percent: 85, workoutEnd: now, reason: "test")
+        defaults.set(try JSONEncoder().encode(scale), forKey: WhoopInsulinScale.key)
+        defaults.set(now, forKey: WhoopInsulinScale.confirmedKey)
+
+        // Absent means on, so an existing install keeps working after an update.
+        #expect(WhoopInsulinScale.adjustmentsEnabled(defaults))
+        #expect(WhoopInsulinScale.current(defaults, now: now) == 85)
+
+        // Off, mid-cut: normal insulin at once.
+        defaults.set(false, forKey: WhoopInsulinScale.enabledKey)
+        #expect(!WhoopInsulinScale.adjustmentsEnabled(defaults))
+        #expect(WhoopInsulinScale.current(defaults, now: now) == 100)
+        #expect(WhoopInsulinScale.current(defaults, now: now.addingTimeInterval(3600)) == 100)
+
+        // Back on, and the stored cut resumes for what is left of its window.
+        defaults.set(true, forKey: WhoopInsulinScale.enabledKey)
+        #expect(WhoopInsulinScale.current(defaults, now: now) == 85)
+    }
+
     // MARK: - Direction under logarithmic dynamic ISF
 
     /// Rebuilds a scenario with different temp targets and preferences, leaving the rest alone.
@@ -301,8 +331,9 @@ import Testing
     /// an SMB with a zero temp to pay it back, so the baseline here reads `rate 0` with a 0.2 unit
     /// SMB, and a target that suppresses the SMB raises the basal rate while asking for less
     /// insulin overall. Comparing either field alone reports a reduction as an increase.
-    @Test("A WHOOP temp target never raises the insulin requirement under logarithmic dynamic ISF")
-    func gymTargetDirectionUnderLogarithmicDynamicISF() throws {
+    @Test(
+        "A WHOOP temp target never raises the insulin requirement under logarithmic dynamic ISF"
+    ) func gymTargetDirectionUnderLogarithmicDynamicISF() throws {
         let base = ParityScenarios.build("dynamic-isf-logarithmic")
         // The percentage route must stay refused here. That is the audited inversion.
         #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: base.preferences))
@@ -352,8 +383,7 @@ import Testing
     }
 
     /// The two cuts that inverted the sign are refused outright rather than delivered backwards.
-    @Test("Cuts too small to express as a target are blocked, not sent")
-    func tinyCutsAreBlockedOnTheTargetRoute() {
+    @Test("Cuts too small to express as a target are blocked, not sent") func tinyCutsAreBlockedOnTheTargetRoute() {
         var preferences = Preferences()
         preferences.useNewFormula = true // logarithmic: the percentage route is refused
         preferences.sigmoid = false
@@ -386,8 +416,7 @@ import Testing
     /// Evan replaced a six-hour fade with a three-hour one on 2026-12-30, holding the full cut
     /// for the first 90 minutes. These live in the algorithm package, not the app test target,
     /// so `swift test` and CI run them without a simulator.
-    @Test("The cut holds for 90 minutes, then fades to nothing by three hours")
-    func fadeHoldsThenFalls() {
+    @Test("The cut holds for 90 minutes, then fades to nothing by three hours") func fadeHoldsThenFalls() {
         let end = Date(timeIntervalSince1970: 1_767_000_000)
         let scale = WhoopInsulinScale(percent: 80, workoutEnd: end, reason: "test")
         #expect(scale.percent(at: end.addingTimeInterval(-60)) == 100)
@@ -404,8 +433,7 @@ import Testing
 
     /// The direction test the cut most needs: whatever is stored, it may only ever ask for
     /// less insulin than normal, never more, and it may only ever weaken as time passes.
-    @Test("The cut only reduces insulin, stays inside its cap, and never steps back on")
-    func fadeNeverRaisesInsulin() {
+    @Test("The cut only reduces insulin, stays inside its cap, and never steps back on") func fadeNeverRaisesInsulin() {
         let end = Date(timeIntervalSince1970: 1_767_000_000)
         for stored in [50, 70, 80, 90, 95, 100, 130] {
             let scale = WhoopInsulinScale(percent: stored, workoutEnd: end, reason: "test")
@@ -423,8 +451,7 @@ import Testing
 
     /// The fade and the learner's look-back are deliberately different lengths. If a later
     /// change collapses them back into one constant, this fails.
-    @Test("The learner still reads six hours of glucose, though the cut ends at three")
-    func observationWindowOutlastsFade() {
+    @Test("The learner still reads six hours of glucose, though the cut ends at three") func observationWindowOutlastsFade() {
         let end = Date(timeIntervalSince1970: 1_767_000_000)
         let scale = WhoopInsulinScale(percent: 80, workoutEnd: end, reason: "test")
         #expect(WhoopInsulinScale.holdHours == 1.5)

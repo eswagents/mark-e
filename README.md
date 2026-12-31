@@ -1,3 +1,7 @@
+> **This is mark-e**, Evan's personal build of Trio with a WHOOP integration that reduces
+> insulin after a workout. See **[MARK-E.md](MARK-E.md)** for what it does, the safety gates
+> and caps it runs behind, and how to turn it off. Everything below is upstream Trio's README.
+
 # Trio &nbsp;&nbsp;&nbsp;[![Discord](https://img.shields.io/discord/1020905149037813862?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.triodocs.org)
 
 ## Introduction

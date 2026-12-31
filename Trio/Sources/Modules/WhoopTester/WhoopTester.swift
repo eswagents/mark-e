@@ -311,8 +311,10 @@ struct WhoopTesterView: View {
                 }
             }
             if service.learner.lessons.isEmpty {
-                Text("Nothing learned yet. The first lesson comes \(Int(WhoopInsulinScale.observationHours)) hours after a workout.")
-                    .foregroundStyle(.secondary)
+                Text(
+                    "Nothing learned yet. The first lesson comes \(Int(WhoopInsulinScale.observationHours)) hours after a workout."
+                )
+                .foregroundStyle(.secondary)
             }
         }
         .listRowBackground(Color.chart)
@@ -590,6 +592,25 @@ struct WhoopSettingsRow: View {
     @ObservedObject var service: WhoopService
 
     var body: some View {
+        // The switch sits here, in Settings, rather than inside the WHOOP screen, so its state
+        // is visible without opening anything and it can be reached in one tap.
+        Toggle(isOn: Binding(
+            get: { service.adjustmentsEnabled },
+            set: { service.adjustmentsEnabled = $0 }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Let WHOOP change insulin")
+                Text(
+                    service.adjustmentsEnabled
+                        ? "After a workout, insulin is reduced for up to 3 hours."
+                        : "Off. Insulin is never changed by WHOOP."
+                )
+                .font(.caption)
+                .foregroundStyle(service.adjustmentsEnabled ? Color.secondary : Color.orange)
+            }
+        }
+        .accessibilityHint("Turning this off returns insulin to normal straight away, even during a workout.")
+
         NavigationLink(destination: WhoopTesterView(service: service)) {
             LabeledContent("WHOOP") {
                 if service.questionAsked != nil { Text("Question waiting").foregroundStyle(.orange) }
