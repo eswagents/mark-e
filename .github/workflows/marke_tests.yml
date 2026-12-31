@@ -1,0 +1,59 @@
+# mark-e's own test workflow.
+#
+# Upstream's "zzz [DO NOT RUN] Automated unit tests" is gated on
+# `github.repository_owner == 'nightscout'` at both the dispatcher and the called
+# workflow, so it has never run here: the WHOOP code that reduces insulin had no
+# CI at all. Rather than unguard upstream's file and have it conflict on every
+# sync, mark-e keeps its own, which is also free to run on a GitHub-hosted runner
+# instead of the `xcode-27` self-hosted label that "4. Build Trio" waits on.
+#
+# This runs tests only. It never signs, builds the app, or touches TestFlight.
+name: mark-e tests
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+# Read-only: this workflow needs the code and nothing else. No secrets are used,
+# and none are inherited.
+permissions:
+  contents: read
+
+# A newer push supersedes an in-flight run on the same ref.
+concurrency:
+  group: marke-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  algorithm:
+    name: Algorithm and WHOOP rules (swift test)
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version || true
+          swift --version
+
+      # AlgorithmPackage symlinks Trio/Sources and TrioTests/OpenAPSSwiftTests, so this
+      # compiles and tests the real WhoopRules.swift the app ships, not a copy.
+      # Europe/Berlin is the timezone the algorithm goldens were recorded in.
+      - name: Run algorithm and WHOOP tests
+        env:
+          TZ: Europe/Berlin
+        run: swift test --package-path AlgorithmPackage
+
+      - name: Run glucose smoothing tests
+        env:
+          TZ: Europe/Berlin
+        run: swift test --package-path GlucoseSmoothing
