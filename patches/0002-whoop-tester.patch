@@ -3897,10 +3897,10 @@ index 000000000..06556d140
 +}
 diff --git a/Trio/Sources/Modules/WhoopTester/WhoopTester.swift b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
 new file mode 100644
-index 000000000..48ed5b873
+index 000000000..f18dcdfb9
 --- /dev/null
 +++ b/Trio/Sources/Modules/WhoopTester/WhoopTester.swift
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,736 @@
 +import SwiftUI
 +import UniformTypeIdentifiers
 +
@@ -3908,6 +3908,9 @@ index 000000000..48ed5b873
 +    @ObservedObject var service: WhoopService
 +    @Environment(\.colorScheme) private var colorScheme
 +    @Environment(AppState.self) private var appState
++    /// Nine sections stacked up, most of them diagnostics. The top of the screen is kept to what
++    /// Evan needs daily: whether WHOOP is connected, what mark-e did and why, and how to undo it.
++    @AppStorage("whoop.showDetails") private var showDetails = false
 +
 +    private var snapshot: WhoopConnectivitySnapshot {
 +        service.connectivity(at: max(Date(), service.freshnessTick))
@@ -3920,14 +3923,26 @@ index 000000000..48ed5b873
 +            if current.troubleshooting != .none { troubleshootingSection(current) }
 +            heartRateSection(current)
 +            insulinSection
-+            learningSection
-+            recentSessionsSection
-+            scoresSection
-+            WhoopHistorySection { workouts in
-+                let records = workouts.map { WhoopWorkoutRecord.fromCSV($0, firstSeenAt: Date()) }
-+                service.syncWorkouts(records)
++            Section {
++                Button(showDetails ? "Hide details" : "Details") {
++                    withAnimation { showDetails.toggle() }
++                }
++                .accessibilityHint(
++                    showDetails
++                        ? "Hides learning, past sessions, scores, history and Bluetooth"
++                        : "Shows learning, past sessions, scores, history and Bluetooth"
++                )
 +            }
-+            connectionSection
++            if showDetails {
++                learningSection
++                recentSessionsSection
++                scoresSection
++                WhoopHistorySection { workouts in
++                    let records = workouts.map { WhoopWorkoutRecord.fromCSV($0, firstSeenAt: Date()) }
++                    service.syncWorkouts(records)
++                }
++                connectionSection
++            }
 +        }
 +        .scrollContentBackground(.hidden)
 +        .background(appState.trioBackgroundColor(for: colorScheme))
@@ -4361,41 +4376,76 @@ index 000000000..48ed5b873
 +        }
 +    }
 +
++    /// Whether WHOOP is holding insulin back right now, in a few words, or nil when it is not.
++    /// Heart rate alone never said this, so the only way to tell was to open the screen.
++    private var affectingInsulin: String? {
++        if let running = service.running, running.isWhoopGym {
++            return running.isEarlyGym ? "target, early" : "target"
++        }
++        if let scale = service.scale, scale.percent < WhoopInsulinScale.highest, now < scale.end {
++            return "\(WhoopInsulinScale.highest - scale.percent)% less"
++        }
++        return nil
++    }
++
++    /// Kept out of the badge's own view builder: inlined, the two together took the type-checker
++    /// past what it will do in reasonable time and the build failed.
++    /// Lifted out of the badge's view builder. Seven cases of Text plus modifiers was already
++    /// close to what the type-checker will do in reasonable time, and adding to it failed the
++    /// build outright, so it stays in a function of its own.
++    @ViewBuilder private func statusText(_ badge: WhoopConnectivitySnapshot.BadgeKind) -> some View {
++        switch badge {
++        case let .live(bpm):
++            Text("WHOOP ·")
++                .foregroundStyle(.secondary)
++            Image(systemName: "heart.fill")
++                .font(.caption2.weight(.bold))
++                .foregroundStyle(.red)
++            Text("\(bpm)")
++                .monospacedDigit()
++                .foregroundStyle(.primary)
++        case .hrDelayed:
++            Text("WHOOP · HR delayed")
++                .foregroundStyle(.orange)
++        case .reconnecting:
++            Text("WHOOP · Reconnecting")
++                .foregroundStyle(.orange)
++        case .bluetoothOff:
++            Text("WHOOP · Bluetooth off")
++                .foregroundStyle(.secondary)
++        case .bluetoothUnauthorized:
++            Text("WHOOP · Allow BT")
++                .foregroundStyle(.orange)
++        case .bluetoothUnsupported:
++            Text("WHOOP · No BT")
++                .foregroundStyle(.secondary)
++        case .notPaired:
++            Text("WHOOP · Pair")
++                .foregroundStyle(.secondary)
++        }
++    }
++
++    @ViewBuilder private func insulinChip(_ cutting: String?) -> some View {
++        if let cutting {
++            Text("·")
++                .foregroundStyle(.secondary)
++            Image(systemName: "arrow.down.right.circle.fill")
++                .font(.caption2.weight(.bold))
++                .foregroundStyle(.blue)
++            Text(cutting)
++                .foregroundStyle(.primary)
++        }
++    }
++
 +    var body: some View {
 +        let current = snapshot
 +        let asking = service.questionAsked != nil
++        let cutting = affectingInsulin
 +        Button { isPresented = true } label: {
 +            HStack(spacing: 4) {
 +                HStack(spacing: 4) {
-+                    switch current.badge {
-+                    case let .live(bpm):
-+                        Text("WHOOP ·")
-+                            .foregroundStyle(.secondary)
-+                        Image(systemName: "heart.fill")
-+                            .font(.caption2.weight(.bold))
-+                            .foregroundStyle(.red)
-+                        Text("\(bpm)")
-+                            .monospacedDigit()
-+                            .foregroundStyle(.primary)
-+                    case .hrDelayed:
-+                        Text("WHOOP · HR delayed")
-+                            .foregroundStyle(.orange)
-+                    case .reconnecting:
-+                        Text("WHOOP · Reconnecting")
-+                            .foregroundStyle(.orange)
-+                    case .bluetoothOff:
-+                        Text("WHOOP · Bluetooth off")
-+                            .foregroundStyle(.secondary)
-+                    case .bluetoothUnauthorized:
-+                        Text("WHOOP · Allow BT")
-+                            .foregroundStyle(.orange)
-+                    case .bluetoothUnsupported:
-+                        Text("WHOOP · No BT")
-+                            .foregroundStyle(.secondary)
-+                    case .notPaired:
-+                        Text("WHOOP · Pair")
-+                            .foregroundStyle(.secondary)
-+                    }
++                    statusText(current.badge)
++                    insulinChip(cutting)
 +                }
 +                .font(.caption.weight(.semibold))
 +                .fontDesign(.rounded)
@@ -4422,7 +4472,9 @@ index 000000000..48ed5b873
 +        .buttonStyle(.plain)
 +        .accessibilityLabel("WHOOP")
 +        .accessibilityValue(
-+            current.summary + (asking ? ", question waiting" : "")
++            current.summary
++                + (cutting.map { ", holding insulin back, \($0)" } ?? "")
++                + (asking ? ", question waiting" : "")
 +        )
 +        .accessibilityHint("Opens WHOOP details")
 +        .sheet(isPresented: $isPresented) {
