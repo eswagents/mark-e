@@ -18,7 +18,31 @@ final class OpenAPS {
         return context
     }
 
-    init(storage: FileStorage, tddStorage: TDDStorage, glucoseStorage: GlucoseStorage, carbsStorage: CarbsStorage) {
+    private let allowsWhoop: (Preferences?) -> Bool
+    private let whoopStateLock = NSLock()
+    private var _lastDeterminationUsedWhoop = false
+
+    /// Whether the most recent non-simulation determination applied a non-100 WHOOP profile scale.
+    var lastDeterminationUsedWhoop: Bool {
+        whoopStateLock.lock()
+        defer { whoopStateLock.unlock() }
+        return _lastDeterminationUsedWhoop
+    }
+
+    private func setLastDeterminationUsedWhoop(_ value: Bool) {
+        whoopStateLock.lock()
+        _lastDeterminationUsedWhoop = value
+        whoopStateLock.unlock()
+    }
+
+    init(
+        storage: FileStorage,
+        tddStorage: TDDStorage,
+        glucoseStorage: GlucoseStorage,
+        carbsStorage: CarbsStorage,
+        allowsWhoop: @escaping (Preferences?) -> Bool = { _ in false }
+    ) {
+        self.allowsWhoop = allowsWhoop
         self.storage = storage
         self.tddStorage = tddStorage
         self.glucoseStorage = glucoseStorage
@@ -255,7 +279,7 @@ final class OpenAPS {
             fetchHours: glucoseFetchHours
         )
 
-        async let prepareTrioCustomOrefVariables = prepareTrioCustomOrefVariables(on: context)
+        async let prepareTrioCustomOrefVariables = prepareTrioCustomOrefVariables(on: context, simulation: simulation)
         async let profileAsync = loadFileFromStorageAsync(name: Settings.profile)
         async let basalAsync = loadFileFromStorageAsync(name: Settings.basalProfile)
         async let autosenseAsync = loadFileFromStorageAsync(name: Settings.autosense)
@@ -362,7 +386,7 @@ final class OpenAPS {
         }
     }
 
-    func prepareTrioCustomOrefVariables(on context: NSManagedObjectContext) async throws -> RawJSON {
+    func prepareTrioCustomOrefVariables(on context: NSManagedObjectContext, simulation: Bool = false) async throws -> RawJSON {
         try await context.perform {
             // Retrieve user preferences
             let userPreferences = self.storage.retrieve(OpenAPS.Settings.preferences, as: Preferences.self)
@@ -378,7 +402,18 @@ final class OpenAPS {
             // Fetch the last active Override
             let activeOverrides = try self.fetchActiveOverrides(on: context)
             let isOverrideActive = activeOverrides.first?.enabled ?? false
-            let overridePercentage = Decimal(activeOverrides.first?.percentage ?? 100)
+            // WHOOP's percentage multiplies the user's own override, so neither is lost.
+            let whoopPercentage = self.allowsWhoop(userPreferences) ? WhoopInsulinScale.current() : 100
+            let userPercentage = Decimal(activeOverrides.first?.percentage ?? 100)
+            let overridePercentage = WhoopInsulinScale.combined(
+                active: isOverrideActive,
+                user: userPercentage,
+                whoop: whoopPercentage
+            )
+            let useWhoop = whoopPercentage != 100
+            if !simulation {
+                self.setLastDeterminationUsedWhoop(useWhoop)
+            }
             let isOverrideIndefinite = activeOverrides.first?.indefinite ?? true
             let disableSMBs = activeOverrides.first?.smbIsOff ?? false
             let overrideTargetBG = activeOverrides.first?.target?.decimalValue ?? 0
@@ -406,13 +441,21 @@ final class OpenAPS {
                 past2hoursAverage: currentTDD > 0 ? averageTDDLastTwoHours : 0,
                 date: Date(),
                 overridePercentage: overridePercentage,
-                useOverride: isOverrideActive,
+                useOverride: isOverrideActive || useWhoop,
                 duration: activeOverrides.first?.duration?.decimalValue ?? 0,
                 unlimited: isOverrideIndefinite,
                 overrideTarget: overrideTargetBG,
                 smbIsOff: disableSMBs,
                 advancedSettings: activeOverrides.first?.advancedSettings ?? false,
-                isfAndCr: activeOverrides.first?.isfAndCr ?? false,
+                // WHOOP scales basal and corrections together, like a percentage override. See
+                // `scalesIsfAndCr`: reading the override's flag alone used to hold WHOOP's cut to
+                // basal only whenever NoSMB was on, which is most of the time.
+                isfAndCr: WhoopInsulinScale.scalesIsfAndCr(
+                    whoopActive: useWhoop,
+                    overrideActive: isOverrideActive,
+                    userPercentage: userPercentage,
+                    overrideIsfAndCr: activeOverrides.first?.isfAndCr ?? false
+                ),
                 isf: activeOverrides.first?.isf ?? false,
                 cr: activeOverrides.first?.cr ?? false,
                 smbIsScheduledOff: activeOverrides.first?.smbIsScheduledOff ?? false,

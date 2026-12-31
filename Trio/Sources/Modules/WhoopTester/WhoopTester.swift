@@ -1,0 +1,736 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct WhoopTesterView: View {
+    @ObservedObject var service: WhoopService
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(AppState.self) private var appState
+    /// Nine sections stacked up, most of them diagnostics. The top of the screen is kept to what
+    /// Evan needs daily: whether WHOOP is connected, what mark-e did and why, and how to undo it.
+    @AppStorage("whoop.showDetails") private var showDetails = false
+
+    private var snapshot: WhoopConnectivitySnapshot {
+        service.connectivity(at: max(Date(), service.freshnessTick))
+    }
+
+    var body: some View {
+        let current = snapshot
+        Form {
+            if service.questionAsked != nil { questionSection }
+            if current.troubleshooting != .none { troubleshootingSection(current) }
+            heartRateSection(current)
+            insulinSection
+            Section {
+                Button(showDetails ? "Hide details" : "Details") {
+                    withAnimation { showDetails.toggle() }
+                }
+                .accessibilityHint(
+                    showDetails
+                        ? "Hides learning, past sessions, scores, history and Bluetooth"
+                        : "Shows learning, past sessions, scores, history and Bluetooth"
+                )
+            }
+            if showDetails {
+                learningSection
+                recentSessionsSection
+                scoresSection
+                WhoopHistorySection { workouts in
+                    let records = workouts.map { WhoopWorkoutRecord.fromCSV($0, firstSeenAt: Date()) }
+                    service.syncWorkouts(records)
+                }
+                connectionSection
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(appState.trioBackgroundColor(for: colorScheme))
+        .navigationTitle("WHOOP")
+        .navigationBarTitleDisplayMode(.automatic)
+        .onAppear { service.refresh() }
+        .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in service.refresh() }
+        .onDisappear { service.stopScan() }
+    }
+
+    private var questionSection: some View {
+        Section(
+            header: Text("What are you doing?"),
+            footer: Text(
+                service
+                    .insulinLock ??
+                    "WHOOP Gym starts by itself on the fake pump. Lifting or Neither undoes it. Neither also rejects this session for post-workout learning."
+            )
+        ) {
+            Text(
+                "Your heart rate has been at or above \(Int(WhoopEffort.highHeartRate)) for \(WhoopEffort.minutesNeeded) minutes."
+            )
+            ForEach(WhoopAnswer.allCases) { answer in
+                Button(answer.rawValue) { service.answer(answer) }.disabled(service.isBusy)
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    private func troubleshootingSection(_ current: WhoopConnectivitySnapshot) -> some View {
+        let copy = troubleshootingCopy(current.troubleshooting, hasLastReading: current.lastValidReadingAt != nil)
+        return Section(header: Text("Troubleshooting")) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(copy.title, systemImage: copy.symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(copy.detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let lastValid = current.lastValidReadingAt {
+                LabeledContent("Last valid reading") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(lastValid, style: .time)
+                        Text(WhoopConnectivity.elapsedDescription(current.secondsSinceLastValidReading))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let reconnect = service.lastReconnectResult {
+                LabeledContent("Latest reconnect") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(reconnect.message)
+                            .multilineTextAlignment(.trailing)
+                        Text(reconnect.date, style: .time)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !service.isDemo, service.pairedName != nil, service.bluetoothAvailability == .poweredOn {
+                Button("Retry connection") { service.retryConnection() }
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    private func troubleshootingCopy(
+        _ kind: WhoopConnectivitySnapshot.TroubleshootingKind,
+        hasLastReading: Bool
+    ) -> (title: String, detail: String, symbol: String) {
+        switch kind {
+        case .bluetoothOff:
+            return (
+                "Bluetooth is off",
+                "Turn on Bluetooth in iPhone Settings so mark-e can reconnect to your WHOOP. This warning clears when readings resume.",
+                "bolt.horizontal.circle"
+            )
+        case .bluetoothUnauthorized:
+            return (
+                "Bluetooth permission needed",
+                "Allow Bluetooth for mark-e in iPhone Settings so it can read heart rate from your WHOOP.",
+                "lock.shield"
+            )
+        case .lostConnection:
+            return (
+                "Strap link lost — reconnecting",
+                "The Bluetooth connection dropped and mark-e is retrying automatically. Keep the strap nearby and confirm Heart Rate Broadcast is on in the WHOOP app.",
+                "arrow.triangle.2.circlepath.circle"
+            )
+        case .delayedReadings:
+            let detail = hasLastReading
+                ?
+                "Bluetooth is still connected, but no fresh heart rate has arrived in over 2 minutes. Check strap fit and Heart Rate Broadcast in the WHOOP app. This clears automatically when readings resume."
+                :
+                "Bluetooth is connected, waiting for the first valid heart rate reading. Check strap fit and Heart Rate Broadcast in the WHOOP app. This clears automatically once readings arrive."
+            return (
+                "Strap connected — heart rate delayed",
+                detail,
+                "clock.badge.exclamationmark"
+            )
+        case .heartRateUpdatesUnavailable:
+            return (
+                "Strap connected — heart rate updates off",
+                "Your strap is connected over Bluetooth, but heart rate updates are not active. Turn on Heart Rate Broadcast in the WHOOP app and tap Retry connection.",
+                "exclamationmark.triangle"
+            )
+        case .none:
+            return ("", "", "")
+        }
+    }
+
+    private func heartRateSection(_ current: WhoopConnectivitySnapshot) -> some View {
+        Section(
+            header: Text("Heart rate & Bluetooth diagnostics"),
+            footer: Text("\(service.status) Diagnostics stay on this phone.")
+        ) {
+            LabeledContent("Status", value: current.summary)
+            LabeledContent("Now", value: current.liveHeartRate.map { "\($0) bpm" } ?? "No live reading")
+            LabeledContent("Bluetooth", value: service.bluetoothAvailability.label)
+            LabeledContent("Strap connection", value: service.strapConnection.label)
+            LabeledContent("Heart rate updates", value: service.heartRateUpdates.label)
+            LabeledContent("Last valid reading") {
+                if let lastValid = current.lastValidReadingAt {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(lastValid, style: .time)
+                        Text(WhoopConnectivity.elapsedDescription(current.secondsSinceLastValidReading))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("None yet").foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Latest reconnect") {
+                if let reconnect = service.lastReconnectResult {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(reconnect.message)
+                            .multilineTextAlignment(.trailing)
+                        Text(reconnect.date, style: .time)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("None yet").foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Bluetooth profile", value: service.profile)
+            LabeledContent("Recorded link gaps", value: "\(service.diagnostics.gapCount)")
+            if let latency = service.diagnostics.latestReconnectLatencySeconds {
+                LabeledContent(
+                    "Last reconnect to HR",
+                    value: WhoopConnectivity.elapsedDescription(latency).replacingOccurrences(of: " ago", with: "")
+                )
+            }
+            if let beats = service.diagnostics.lastObservedBeatIntervals {
+                LabeledContent("Beat intervals (2A37)", value: beats ? "Present" : "Not sent")
+            }
+            if service.diagnostics.duplicateSubscriptionsPrevented > 0 {
+                LabeledContent("Duplicate subscribes skipped", value: "\(service.diagnostics.duplicateSubscriptionsPrevented)")
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    private var insulinSection: some View {
+        Section(
+            header: Text("Fake pump insulin"),
+            footer: Text(
+                "Test only. Never dose from this screen. Trio also holds back small automatic boluses while a high target runs, unless you allow them in SMB settings."
+            )
+        ) {
+            if let running = service.running {
+                LabeledContent(running.isEarlyGym ? "\(running.name), before the session" : running.name) {
+                    Text("\(running.target.formatted()) mg/dL until ") + Text(running.end, style: .time)
+                }
+                if running.isWhoopGym {
+                    snapshots
+                    Button("Cancel WHOOP Gym", role: .destructive) { service.cancelGym() }.disabled(service.isBusy)
+                }
+            } else {
+                LabeledContent("Temp target", value: "None")
+                // A cut that only reacts to a finished workout cannot take back insulin already given.
+                Button("Gym in about an hour") { service.startEarlyGym() }.disabled(service.isBusy)
+            }
+            if let scale = service.scale {
+                LabeledContent("Experimental profile scale") {
+                    Text("\(service.percentNow)% requested until ") + Text(scale.end, style: .time)
+                }
+                Text(scale.reason).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let blocked = service.algorithmLock { Text(blocked).foregroundStyle(.orange) }
+            if let answer = service.lastAnswer { LabeledContent("Last answer", value: answer) }
+            if let note = service.note { Text(note).foregroundStyle(.orange) }
+            if let lock = service.insulinLock { Text(lock).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    @ViewBuilder private var snapshots: some View {
+        if let after = service.after {
+            Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 8) {
+                GridRow {
+                    Text("Trio wanted").gridColumnAlignment(.leading)
+                    Text("Before")
+                    Text("With Gym")
+                }
+                .font(.footnote.bold())
+                row("Glucose", \.glucose, "%.0f")
+                row("Target", \.target, "%.0f")
+                row("Insulin needed (U)", \.insulinRequested, "%.2f")
+                row("Basal (U/hr)", \.basalRate, "%.2f")
+                row("Small bolus (U)", \.smallBolus, "%.2f")
+            }
+            .font(.subheadline.monospacedDigit())
+            Text(
+                "Before \(service.before.map { time($0.date) } ?? "unknown"), with Gym \(time(after.date)). If glucose differs, part of the change comes from that."
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+            Text("Waiting for Trio's next calculation.").foregroundStyle(.secondary)
+        }
+    }
+
+    private func row(_ title: String, _ value: KeyPath<WhoopInsulinSnapshot, Double>, _ format: String) -> some View {
+        row(title, service.before?[keyPath: value], service.after?[keyPath: value], format)
+    }
+
+    private func row(_ title: String, _ value: KeyPath<WhoopInsulinSnapshot, Double?>, _ format: String) -> some View {
+        row(title, service.before?[keyPath: value], service.after?[keyPath: value], format)
+    }
+
+    private func row(_ title: String, _ before: Double?, _ after: Double?, _ format: String) -> some View {
+        GridRow {
+            Text(title)
+            Text(before.map { String(format: format, $0) } ?? "–")
+            Text(after.map { String(format: format, $0) } ?? "–")
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+
+    private var learningSection: some View {
+        Section(
+            header: Text("Learning"),
+            footer: Text(
+                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. Swipe a change away to undo it."
+            )
+        ) {
+            LabeledContent("Cut after a workout", value: "\(service.learner.cut)%")
+            ForEach(service.learner.lessons.prefix(10)) { lesson in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(lesson.date, style: .date).font(.subheadline)
+                        Spacer()
+                        Text("\(lesson.cutBefore)% → \(lesson.cutAfter)%")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(lesson.cutBefore == lesson.cutAfter ? .secondary : .primary)
+                    }
+                    Text(lesson.reason).font(.footnote).foregroundStyle(.secondary)
+                }
+                .swipeActions {
+                    if lesson == service.learner.lessons.first, lesson.cutBefore != lesson.cutAfter {
+                        Button("Undo") { service.undo(lesson) }
+                    }
+                }
+            }
+            if service.learner.lessons.isEmpty {
+                Text("Nothing learned yet. The first lesson comes \(Int(WhoopInsulinScale.hours)) hours after a workout.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    private var recentSessionsSection: some View {
+        let recent = Array(service.sessionLedger.sessions.sorted {
+            ($0.effectiveStart ?? .distantPast) > ($1.effectiveStart ?? .distantPast)
+        }.prefix(5))
+        return Group {
+            if !recent.isEmpty {
+                Section(
+                    header: Text("Recent sessions"),
+                    footer: Text(
+                        "Your corrections always win over later WHOOP edits or syncs. Dismissed detections never count as training examples."
+                    )
+                ) {
+                    ForEach(recent) { session in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sessionLabel(session.resolvedLabel))
+                                        .font(.subheadline.weight(.medium))
+                                    if let start = session.effectiveStart {
+                                        Text(start.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let sport = session.whoopSport, !sport.isEmpty {
+                                        Text("WHOOP: \(sport)\(session.whoopDeleted ? " (removed)" : "")")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Menu("Correct") {
+                                    Button("Cardio") { service.correctSession(localID: session.localID, label: .cardio) }
+                                    Button("Lifting") { service.correctSession(localID: session.localID, label: .lifting) }
+                                    Button("Walk") { service.correctSession(localID: session.localID, label: .walk) }
+                                    Button("Dismiss", role: .destructive) {
+                                        service.correctSession(localID: session.localID, label: .dismissed) }
+                                }
+                                .font(.footnote)
+                            }
+                            if session.matchState == .ambiguous, !session.candidateWhoopIDs.isEmpty {
+                                Text("Overlaps multiple WHOOP workouts — pick one if needed:")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                ForEach(session.candidateWhoopIDs, id: \.self) { candidateID in
+                                    if let candidate = service.sessionLedger.workoutsByID[candidateID] {
+                                        Button(
+                                            "Match: \(candidate.sport) (\(candidate.start.formatted(date: .omitted, time: .shortened)))"
+                                        ) {
+                                            service.bindSession(localID: session.localID, to: candidateID)
+                                        }
+                                        .font(.caption)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .listRowBackground(Color.chart)
+            }
+        }
+    }
+
+    private func sessionLabel(_ label: WhoopActivityLabel) -> String {
+        switch label {
+        case .cardio: return "Cardio"
+        case .lifting: return "Lifting"
+        case .walk: return "Walk"
+        case .other: return "Other"
+        case .unknown: return "Unlabeled"
+        case .dismissed: return "Dismissed"
+        }
+    }
+
+    private var scoresSection: some View {
+        Section(
+            header: Text("Scores"),
+            footer: Text(
+                "Worked out here from your heart rate with published formulas. They are not WHOOP's scores and never change insulin."
+            )
+        ) {
+            LabeledContent("Max heart rate") {
+                TextField("Not set", value: Binding(
+                    get: { service.maxHeartRate == 0 ? nil : service.maxHeartRate },
+                    set: { service.maxHeartRate = $0.map { min(max($0, 100), 230) } ?? 0 }
+                ), format: .number)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+            }
+            LabeledContent("Load today", value: service.maxHeartRate == 0 ? "Enter max heart rate" : "\(service.loadToday)")
+            LabeledContent("Live HRV (RMSSD)", value: hrvText)
+            if FileManager.default.fileExists(atPath: service.log.url.path) {
+                ShareLink("Export heart rate log", item: service.log.url)
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
+    private var hrvText: String {
+        guard service.connectivity().isFresh else { return "No fresh data" }
+        if let hrv = service.hrv { return "\(Int(hrv.rounded())) ms" }
+        if service.sendsBeatTiming { return "Collecting" }
+        return service.heartRate == nil ? "No data" : "No beat intervals"
+    }
+
+    private var connectionSection: some View {
+        Section(
+            header: Text("Connection"),
+            footer: Text(
+                "In the WHOOP app, turn on Heart Rate Broadcast, then find and tap your WHOOP here. The app only ever connects to the one you pick."
+            )
+        ) {
+            if let name = service.pairedName {
+                LabeledContent("Paired", value: name)
+                Button("Forget this WHOOP", role: .destructive) { service.forget() }
+            }
+            Button(service.isScanning ? "Stop looking" : "Find my WHOOP") {
+                if service.isScanning { service.stopScan() } else { service.scan() }
+            }
+            if service.isScanning {
+                ForEach(service.nearby) { device in
+                    Button(device.name) { service.pair(device) }
+                }
+            }
+            #if targetEnvironment(simulator)
+                Button("Demo: start a made-up workout") { service.startDemo() }
+                Button("Demo: lose the strap") { service.stopDemoBeats() }
+            #endif
+        }
+        .listRowBackground(Color.chart)
+    }
+}
+
+/// Compact WHOOP status badge under the pump on Home. Uses Trio's native pill styling, keeps
+/// pending questions visible without hiding status, and opens WHOOP details in every state.
+struct WhoopHomeButton: View {
+    @ObservedObject var service: WhoopService
+    let now: Date
+    @State private var isPresented = false
+
+    private var snapshot: WhoopConnectivitySnapshot {
+        service.connectivity(at: max(now, service.freshnessTick))
+    }
+
+    private var accentColor: Color {
+        switch snapshot.badge {
+        case .live: return .red
+        case .bluetoothUnauthorized,
+             .hrDelayed,
+             .reconnecting: return .orange
+        case .bluetoothOff,
+             .bluetoothUnsupported,
+             .notPaired: return .secondary
+        }
+    }
+
+    /// Whether WHOOP is holding insulin back right now, in a few words, or nil when it is not.
+    /// Heart rate alone never said this, so the only way to tell was to open the screen.
+    private var affectingInsulin: String? {
+        if let running = service.running, running.isWhoopGym {
+            return running.isEarlyGym ? "target, early" : "target"
+        }
+        if let scale = service.scale, scale.percent < WhoopInsulinScale.highest, now < scale.end {
+            return "\(WhoopInsulinScale.highest - scale.percent)% less"
+        }
+        return nil
+    }
+
+    /// Kept out of the badge's own view builder: inlined, the two together took the type-checker
+    /// past what it will do in reasonable time and the build failed.
+    /// Lifted out of the badge's view builder. Seven cases of Text plus modifiers was already
+    /// close to what the type-checker will do in reasonable time, and adding to it failed the
+    /// build outright, so it stays in a function of its own.
+    @ViewBuilder private func statusText(_ badge: WhoopConnectivitySnapshot.BadgeKind) -> some View {
+        switch badge {
+        case let .live(bpm):
+            Text("WHOOP ·")
+                .foregroundStyle(.secondary)
+            Image(systemName: "heart.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.red)
+            Text("\(bpm)")
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+        case .hrDelayed:
+            Text("WHOOP · HR delayed")
+                .foregroundStyle(.orange)
+        case .reconnecting:
+            Text("WHOOP · Reconnecting")
+                .foregroundStyle(.orange)
+        case .bluetoothOff:
+            Text("WHOOP · Bluetooth off")
+                .foregroundStyle(.secondary)
+        case .bluetoothUnauthorized:
+            Text("WHOOP · Allow BT")
+                .foregroundStyle(.orange)
+        case .bluetoothUnsupported:
+            Text("WHOOP · No BT")
+                .foregroundStyle(.secondary)
+        case .notPaired:
+            Text("WHOOP · Pair")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private func insulinChip(_ cutting: String?) -> some View {
+        if let cutting {
+            Text("·")
+                .foregroundStyle(.secondary)
+            Image(systemName: "arrow.down.right.circle.fill")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.blue)
+            Text(cutting)
+                .foregroundStyle(.primary)
+        }
+    }
+
+    var body: some View {
+        let current = snapshot
+        let asking = service.questionAsked != nil
+        let cutting = affectingInsulin
+        Button { isPresented = true } label: {
+            HStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    statusText(current.badge)
+                    insulinChip(cutting)
+                }
+                .font(.caption.weight(.semibold))
+                .fontDesign(.rounded)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .glassMaterialFill(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(accentColor.opacity(0.35), lineWidth: 1)
+                )
+
+                if asking {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("WHOOP")
+        .accessibilityValue(
+            current.summary
+                + (cutting.map { ", holding insulin back, \($0)" } ?? "")
+                + (asking ? ", question waiting" : "")
+        )
+        .accessibilityHint("Opens WHOOP details")
+        .sheet(isPresented: $isPresented) {
+            NavigationStack {
+                WhoopTesterView(service: service)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { isPresented = false } }
+                    }
+            }
+        }
+    }
+}
+
+/// The Settings row. Shows when a question is waiting.
+struct WhoopSettingsRow: View {
+    @ObservedObject var service: WhoopService
+
+    var body: some View {
+        NavigationLink(destination: WhoopTesterView(service: service)) {
+            LabeledContent("WHOOP") {
+                if service.questionAsked != nil { Text("Question waiting").foregroundStyle(.orange) }
+            }
+        }
+        .accessibilityLabel(service.questionAsked == nil ? "WHOOP" : "WHOOP, question waiting")
+    }
+}
+
+/// Imported scores are for context only. No path to therapy settings or live measurements.
+struct WhoopHistorySection: View {
+    let store: WhoopHistoryStore
+    let onWorkoutsImported: (([WhoopArchive.Workout]) -> Void)?
+    @State private var archive = WhoopArchive()
+    @State private var selecting = false
+    @State private var confirmingRemoval = false
+    @State private var busy = false
+    @State private var hasStoredFile = false
+    @State private var issue: String?
+
+    init(
+        store: WhoopHistoryStore = .defaultStore,
+        onWorkoutsImported: (([WhoopArchive.Workout]) -> Void)? = nil
+    ) {
+        self.store = store
+        self.onWorkoutsImported = onWorkoutsImported
+    }
+
+    var body: some View {
+        Section {
+            if let latest = archive.latest {
+                LabeledContent("Latest cycle", value: latest.start.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("Recovery", value: display(latest.recovery, "%"))
+                LabeledContent("WHOOP HRV", value: display(latest.hrv, " ms"))
+                LabeledContent("Prior 28 cycles · median HRV", value: display(archive.medianHRV, " ms"))
+                LabeledContent("Resting heart rate", value: display(latest.restingHR, " bpm"))
+                LabeledContent("Sleep", value: display(latest.sleepMinutes, " min"))
+                LabeledContent("Day strain", value: display(latest.strain, ""))
+            }
+            if !archive.workouts.isEmpty || !archive.cycles.isEmpty {
+                Text("\(archive.cycles.count) cycles · \(archive.workouts.count) workouts")
+                if let last = archive.workouts.first {
+                    LabeledContent(last.sport, value: last.start.formatted(date: .abbreviated, time: .shortened))
+                }
+            }
+            Button(busy ? "Reading history…" : "Import WHOOP CSV") { selecting = true }
+                .disabled(busy)
+            if hasStoredFile || !archive.cycles.isEmpty || !archive.workouts.isEmpty {
+                Button("Remove imported history", role: .destructive) { confirmingRemoval = true }
+                    .disabled(busy)
+            }
+            if let issue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
+        } header: {
+            Text("Imported history")
+        } footer: {
+            Text(
+                "Select physiological_cycles.csv or workouts.csv from your WHOOP export. Each file replaces its own history on this phone and stays excluded from backups. Historical scores never control insulin."
+            )
+        }
+        .listRowBackground(Color.chart)
+        .task { await reload() }
+        .fileImporter(isPresented: $selecting, allowedContentTypes: [.commaSeparatedText]) { result in
+            handleFileSelection(result)
+        }
+        .confirmationDialog("Remove imported WHOOP history?", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+            Button("Remove history", role: .destructive) { removeHistory() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "This deletes only the imported CSV history stored on this phone. Live readings and therapy settings stay unchanged."
+            )
+        }
+    }
+
+    private func reload() async {
+        let store = store
+        do {
+            let loaded = try await Task.detached(priority: .utility) {
+                (exists: store.fileExists(), archive: try store.load())
+            }.value
+            hasStoredFile = loaded.exists
+            archive = loaded.archive
+            issue = nil
+        } catch {
+            hasStoredFile = store.fileExists()
+            issue = "Saved history could not be read. You can remove it or import a valid CSV."
+        }
+    }
+
+    private func handleFileSelection(_ result: Result<URL, Error>) {
+        switch result {
+        case let .success(url):
+            busy = true
+            issue = nil
+            let previous = archive
+            let store = store
+            Task { @MainActor in
+                defer { busy = false }
+                do {
+                    let previousWorkouts = previous.workouts
+                    let updated = try await Task.detached(priority: .userInitiated) {
+                        try store.importCSV(from: url, into: previous)
+                    }.value
+                    archive = updated
+                    hasStoredFile = store.fileExists()
+                    if updated.workouts != previousWorkouts, !updated.workouts.isEmpty {
+                        onWorkoutsImported?(updated.workouts)
+                    }
+                } catch {
+                    hasStoredFile = store.fileExists()
+                    issue = WhoopHistoryStore.importErrorMessage(for: error)
+                }
+            }
+        case let .failure(error):
+            if let message = WhoopHistoryStore.pickerErrorMessage(for: error) {
+                issue = message
+            }
+        }
+    }
+
+    private func removeHistory() {
+        busy = true
+        issue = nil
+        let store = store
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try store.remove()
+                }.value
+                archive = WhoopArchive()
+                hasStoredFile = false
+            } catch {
+                hasStoredFile = store.fileExists()
+                issue = "Could not remove saved history."
+            }
+        }
+    }
+
+    private func display(_ value: Double?, _ unit: String) -> String {
+        guard let value else { return "Unavailable" }
+        return value.formatted(.number.precision(.fractionLength(0 ... 1))) + unit
+    }
+}

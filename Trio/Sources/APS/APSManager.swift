@@ -3,6 +3,7 @@ import CoreData
 import Foundation
 import LoopKit
 import LoopKitUI
+import MockKit
 import SwiftDate
 import Swinject
 
@@ -163,6 +164,8 @@ private actor LoopGuard {
 
 final class BaseAPSManager: APSManager, Injectable {
     private let processQueue = DispatchQueue(label: "BaseAPSManager.processQueue")
+    /// Kept so the WHOOP Gym target can be re-checked at enactment; `@Injected` cannot reach it.
+    private let whoopResolver: Resolver
     private let therapyProfileManagerLock = NSLock()
     private var resolvedTherapyProfileManager: TherapyProfileManager?
     @Injected() private var storage: FileStorage!
@@ -250,8 +253,16 @@ final class BaseAPSManager: APSManager, Injectable {
     }
 
     init(resolver: Resolver) {
+        whoopResolver = resolver
         injectServices(resolver)
-        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage)
+        openAPS = OpenAPS(storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage) {
+            [weak self] preferences in
+            WhoopInsulinScale.allowed(
+                mock: self?.deviceDataManager.pumpManager is MockPumpManager,
+                uploading: self?.settingsManager.settings.isUploadEnabled ?? true,
+                preferences: preferences
+            )
+        }
         lastDosingMode = settingsManager.settings.dosingMode
         broadcaster.register(SettingsObserver.self, observer: self)
         subscribe()
@@ -860,17 +871,105 @@ final class BaseAPSManager: APSManager, Injectable {
             throw APSError.manualBasalTemp(message: "Loop not possible during the manual basal temp")
         }
 
+        // Re-check WHOOP safety right before enacting in case pump, upload, or algorithm settings flipped mid-loop.
+        let usedWhoopScale = openAPS.lastDeterminationUsedWhoop
+        let currentPreferences = await storage.retrieveAsync(OpenAPS.Settings.preferences, as: Preferences.self)
+        if let reason = WhoopInsulinScale.enactmentBlockReason(
+            usedWhoopScale: usedWhoopScale,
+            hasSimulatedPump: pump is MockPumpManager,
+            uploadsToNightscout: settingsManager.settings.isUploadEnabled,
+            preferences: currentPreferences
+        ) {
+            WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                action: "loop_enact",
+                stage: .blocked,
+                whoopScalePercent: WhoopInsulinScale.current(),
+                detail: reason
+            ))
+            warning(.loop, reason)
+            throw APSError.apsError(message: reason)
+        }
+
+        // The Gym temp target changes every dose while it runs, so it is re-checked here too.
+        // Cancelling it in `refresh` alone is too late: that only runs after a loop has succeeded.
+        let whoopGym = WhoopGymTarget(resolver: whoopResolver)
+        if let gymRunning = try? await whoopGym.running(), gymRunning.isWhoopGym,
+           let reason = WhoopGymTarget.enactmentBlockReason(
+               gymRunning: true,
+               hasSimulatedPump: pump is MockPumpManager,
+               uploadsToNightscout: settingsManager.settings.isUploadEnabled
+           )
+        {
+            try? await whoopGym.cancel()
+            WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                action: "loop_enact",
+                stage: .blocked,
+                targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                detail: reason
+            ))
+            warning(.loop, reason)
+            throw APSError.apsError(message: reason)
+        }
+
         let (rateDecimal, durationInSeconds, smbToDeliver) = try await setValues(determinationID: determinationID)
 
         if let rate = rateDecimal, let duration = durationInSeconds {
-            try await performBasal(pump: pump, rate: rate, duration: duration)
-            info(.loop, "Temp basal enacted: \(rate) U/h for \(Int(duration / 60)) min")
+            do {
+                try await performBasal(pump: pump, rate: rate, duration: duration)
+                if usedWhoopScale {
+                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                        action: "loop_basal",
+                        stage: .enacted,
+                        rateUPerHr: rate.doubleValue,
+                        whoopScalePercent: WhoopInsulinScale.current(),
+                        detail: "Mock temp basal enacted for \(Int(duration / 60)) min"
+                    ))
+                }
+                info(.loop, "Temp basal enacted: \(rate) U/h for \(Int(duration / 60)) min")
+            } catch {
+                if usedWhoopScale {
+                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                        action: "loop_basal",
+                        stage: .failed,
+                        rateUPerHr: rate.doubleValue,
+                        whoopScalePercent: WhoopInsulinScale.current(),
+                        detail: error.localizedDescription
+                    ))
+                }
+                throw error
+            }
         }
 
         // only perform a bolus if smbToDeliver is > 0
         if let smb = smbToDeliver, smb.compare(NSDecimalNumber(value: 0)) == .orderedDescending {
-            try await performBolus(pump: pump, smbToDeliver: smb)
-            info(.loop, "SMB enacted: \(smb) U")
+            do {
+                try await performBolus(pump: pump, smbToDeliver: smb)
+                if usedWhoopScale {
+                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                        action: "loop_smb",
+                        stage: .enacted,
+                        smbUnits: smb.doubleValue,
+                        whoopScalePercent: WhoopInsulinScale.current(),
+                        detail: "Mock SMB enacted"
+                    ))
+                }
+                info(.loop, "SMB enacted: \(smb) U")
+            } catch {
+                if usedWhoopScale {
+                    let stage: WhoopDeliveryReceipt.Stage = {
+                        if case PumpManagerError.uncertainDelivery = error { return .uncertain }
+                        return .failed
+                    }()
+                    WhoopDeliveryAuditLog.record(WhoopDeliveryReceipt(
+                        action: "loop_smb",
+                        stage: stage,
+                        smbUnits: smb.doubleValue,
+                        whoopScalePercent: WhoopInsulinScale.current(),
+                        detail: error.localizedDescription
+                    ))
+                }
+                throw error
+            }
         }
         return true
     }

@@ -280,6 +280,12 @@ extension Settings {
                     .listRowBackground(Color.chart)
 
                     Section(
+                        header: Text("WHOOP"),
+                        content: { WhoopSettingsRow(service: resolver.resolve(WhoopService.self)!) }
+                    )
+                    .listRowBackground(Color.chart)
+
+                    Section(
                         content: {
                             NavigationLink(destination: ReportProblemView(state: state)) {
                                 Text("Report a Problem")

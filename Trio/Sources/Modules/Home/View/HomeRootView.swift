@@ -24,6 +24,32 @@ extension Home {
         @State var isConfirmStopTempTargetShown = false
         @State var isMenuPresented = false
         @State var showTreatments = false
+
+        /// Scanning a label is how Evan logs most meals, and it was four taps deep. This is
+        /// navigation only: it opens the same scanner on the Treatments screen, which owns carb
+        /// entry, rather than giving Home a carb path of its own.
+        private var foodScanButton: some View {
+            Button {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: FoodScanShortcut.key)
+                state.showModal(for: .treatmentView)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "barcode.viewfinder")
+                        .font(.caption2.weight(.bold))
+                    Text("Scan food")
+                }
+                .font(.caption.weight(.semibold))
+                .fontDesign(.rounded)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .glassMaterialFill(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Scan food")
+            .accessibilityHint("Opens the barcode and label scanner")
+        }
+
         @State var selectedTab: Int = 0
         static let treatmentTabTag = 4
         @State var showQuickPickTreatmentsPicker = false
@@ -242,8 +268,12 @@ extension Home {
                         BluetoothRequiredView()
                     } else {
                         HStack(alignment: .center, spacing: 0) {
-                            pumpView
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 4) {
+                                pumpView
+                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
+                                foodScanButton
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             glucoseView
                                 .frame(width: 130)

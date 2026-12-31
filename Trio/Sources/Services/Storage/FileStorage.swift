@@ -148,21 +148,21 @@ final class BaseFileStorage: FileStorage {
     }
 
     func append<Value: JSON, T: Equatable>(_ newValues: [Value], to name: String, uniqBy keyPath: KeyPath<Value, T>) {
-        if let value = retrieve(name, as: Value.self) {
-            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
-                save(newValues, as: name)
-                return
-            }
-            append(newValues, to: name)
-        } else if var values = retrieve(name, as: [Value].self) {
+        if var values = retrieve(name, as: [Value].self) {
             for newValue in newValues {
                 if let index = values.firstIndex(where: { $0[keyPath: keyPath] == newValue[keyPath: keyPath] }) {
                     values[index] = newValue
                 } else {
                     values.append(newValue)
                 }
-                save(values, as: name)
             }
+            save(values, as: name)
+        } else if let value = retrieve(name, as: Value.self) {
+            if newValues.firstIndex(where: { $0[keyPath: keyPath] == value[keyPath: keyPath] }) != nil {
+                save(newValues, as: name)
+                return
+            }
+            append(newValues, to: name)
         } else {
             save(newValues, as: name)
         }

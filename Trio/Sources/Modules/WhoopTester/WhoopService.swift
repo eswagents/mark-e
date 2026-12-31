@@ -1,0 +1,1470 @@
+import Combine
+import CoreBluetooth
+import CoreData
+import Foundation
+import MockKit
+import Swinject
+import UIKit
+import UserNotifications
+
+// MARK: - Insulin action
+
+/// Runs a temp target of its own, so the user's presets and targets are never changed.
+struct WhoopGymTarget {
+    static let name = "WHOOP Gym"
+    static let target: Decimal = 130
+    static let minutes: Decimal = 240
+
+    enum Failure: LocalizedError, Equatable {
+        case otherTargetRunning(String)
+        case locked
+        case notRunning
+
+        var errorDescription: String? {
+            switch self {
+            case let .otherTargetRunning(name): return "\"\(name)\" is already running, so it was left alone."
+            case .locked: return "Simulator or upload settings changed. Gym did not start."
+            case .notRunning: return "WHOOP Gym is not running."
+            }
+        }
+    }
+
+    struct Running: Equatable {
+        let name: String
+        let target: Decimal
+        let start: Date
+        let end: Date
+        var isWhoopGym: Bool { name == WhoopGymTarget.name }
+        /// An early target is the same guarded WHOOP Gym target, told apart by its shorter length,
+        /// so saying the gym is coming needs no stored state of its own to survive a restart.
+        var isEarlyGym: Bool {
+            isWhoopGym && Int(end.timeIntervalSince(start) / 60) == Int(truncating: WhoopPreGym.minutes as NSNumber)
+        }
+    }
+
+    let resolver: Resolver
+    var contextProvider: () -> NSManagedObjectContext = { CoreDataStack.shared.newTaskContext() }
+
+    /// Why insulin may not change right now, or nil when it may.
+    func lock() -> String? {
+        guard let settings = resolver.resolve(SettingsManager.self)?.settings else {
+            return "Insulin is unchanged. Trio is still starting."
+        }
+        return Self.lock(
+            hasSimulatedPump: resolver.resolve(DeviceDataManager.self)?.pumpManager is MockPumpManager,
+            uploadsToNightscout: settings.isUploadEnabled
+        )
+    }
+
+    /// Another Trio on the same Nightscout can import temp targets and run them on a real pump.
+    static func lock(hasSimulatedPump: Bool, uploadsToNightscout: Bool) -> String? {
+        WhoopGymLock.reason(hasSimulatedPump: hasSimulatedPump, uploadsToNightscout: uploadsToNightscout)
+    }
+
+    /// True once a real pump is connected. A pump that has not loaded yet does not count.
+    func hasRealPump() -> Bool {
+        guard let pump = resolver.resolve(DeviceDataManager.self)?.pumpManager else { return false }
+        return !(pump is MockPumpManager)
+    }
+
+    /// Why a determination must not be enacted while our target is running. See `WhoopGymLock`.
+    static func enactmentBlockReason(
+        gymRunning: Bool,
+        hasSimulatedPump: Bool,
+        uploadsToNightscout: Bool
+    ) -> String? {
+        WhoopGymLock.enactmentBlockReason(
+            gymRunning: gymRunning,
+            hasSimulatedPump: hasSimulatedPump,
+            uploadsToNightscout: uploadsToNightscout
+        )
+    }
+
+    /// Reads Core Data, because Trio writes its temp target file a moment after a change.
+    func running() async throws -> Running? {
+        let context = contextProvider()
+        return try await context.perform {
+            try context.fetch(TempTargetStored.fetch(.lastActiveTempTarget, ascending: false)).lazy
+                .compactMap { row -> Running? in
+                    guard let start = row.date, let minutes = row.duration?.doubleValue else { return nil }
+                    let end = start.addingTimeInterval(minutes * 60)
+                    guard start <= Date(), end > Date() else { return nil }
+                    return Running(
+                        name: row.name ?? "Temp target",
+                        target: row.target?.decimalValue ?? 0,
+                        start: start,
+                        end: end
+                    )
+                }.first
+        }
+    }
+
+    func start(minutes: Decimal = Self.minutes, target: Decimal = Self.target, authorized: () -> Bool) async throws {
+        if let other = try await running() { throw Failure.otherTargetRunning(other.name) }
+        guard authorized() else { throw Failure.locked }
+        let row = try await resolver.resolve(TempTargetsStorage.self)!.storeTempTarget(tempTarget: TempTarget(
+            name: Self.name,
+            createdAt: Date(),
+            targetTop: target,
+            targetBottom: target,
+            duration: minutes,
+            enteredBy: TempTarget.local,
+            reason: TempTarget.custom,
+            isPreset: false,
+            enabled: false,
+            halfBasalTarget: nil
+        ))
+        guard authorized() else {
+            await removeUnactivatedRow(row)
+            throw Failure.locked
+        }
+        try await resolver.resolve(AdjustmentManager.self)!.activateTempTarget(.objectID(row), source: .app)
+        try await keepOffNightscout()
+    }
+
+    private func removeUnactivatedRow(_ objectID: NSManagedObjectID) async {
+        let context = contextProvider()
+        await context.perform {
+            guard let stored = try? context.existingObject(with: objectID) else { return }
+            context.delete(stored)
+            if context.hasChanges { try? context.save() }
+        }
+    }
+
+    func cancel() async throws {
+        guard try await running()?.isWhoopGym == true else { throw Failure.notRunning }
+        try await resolver.resolve(AdjustmentManager.self)!.cancelTempTarget(source: .app)
+        try await keepOffNightscout()
+    }
+
+    /// Marks our entries as already sent, so turning upload on later does not send them.
+    func keepOffNightscout() async throws {
+        let context = contextProvider()
+        try await context.perform {
+            let named = NSPredicate(format: "name == %@", Self.name)
+            let rows = TempTargetStored.fetchRequest() as NSFetchRequest<TempTargetStored>
+            rows.predicate = named
+            try context.fetch(rows).forEach { $0.isUploadedToNS = true }
+            let runs = TempTargetRunStored.fetchRequest() as NSFetchRequest<TempTargetRunStored>
+            runs.predicate = named
+            try context.fetch(runs).forEach { $0.isUploadedToNS = true }
+            if context.hasChanges { try context.save() }
+        }
+    }
+}
+
+/// What Trio wanted to do at one moment.
+struct WhoopInsulinSnapshot: Codable, Equatable {
+    let date: Date
+    let glucose: Double
+    let target: Double
+    let insulinRequested: Double
+    let basalRate: Double?
+    let smallBolus: Double
+
+    init?(_ row: OrefDetermination) {
+        guard let date = row.deliverAt, let target = row.currentTarget else { return nil }
+        self.date = date
+        self.target = target.doubleValue
+        glucose = row.glucose?.doubleValue ?? 0
+        insulinRequested = row.insulinReq?.doubleValue ?? 0
+        basalRate = row.rate?.doubleValue
+        smallBolus = row.smbToDeliver?.doubleValue ?? 0
+    }
+}
+
+// MARK: - Service
+
+/// Holds the WHOOP Bluetooth connection for the life of the app. Everything here runs on the main queue.
+final class WhoopService: NSObject, ObservableObject {
+    static let staleAfter: TimeInterval = WhoopConnectivity.staleAfter
+
+    struct Device: Identifiable, Equatable {
+        let id: UUID
+        let name: String
+    }
+
+    @Published private(set) var profile = "No service detected"
+    @Published private(set) var status = "No WHOOP connected."
+    @Published private(set) var bluetoothAvailability: WhoopBluetoothAvailability = .starting
+    @Published private(set) var strapConnection: WhoopStrapConnection = .notPaired
+    @Published private(set) var heartRateUpdates: WhoopHeartRateUpdates = .notConnected
+    @Published private(set) var heartRate: Int?
+    /// Retained across disconnect and Bluetooth loss for diagnosis. Never displayed as live heart rate.
+    @Published private(set) var lastValidReadingAt: Date?
+    @Published private(set) var lastReconnectResult: WhoopReconnectResult?
+    /// Advances on beats, staleness expiry, and app resume so Home and details share one freshness clock.
+    @Published private(set) var freshnessTick = Date()
+    @Published private(set) var hrv: Double?
+    @Published private(set) var sendsBeatTiming = false
+    @Published private(set) var loadToday = 0
+    @Published private(set) var nearby: [Device] = []
+    @Published private(set) var isScanning = false
+    @Published private(set) var isDemo = false
+    @Published private(set) var questionAsked: Date?
+    @Published private(set) var lastAnswer: String?
+    @Published private(set) var running: WhoopGymTarget.Running?
+    @Published private(set) var before: WhoopInsulinSnapshot?
+    @Published private(set) var after: WhoopInsulinSnapshot?
+    @Published private(set) var note: String?
+    @Published private(set) var isBusy = false
+    @Published private(set) var isStale = true
+    /// The insulin percentage in use right now, and the workout it follows.
+    @Published private(set) var scale: WhoopInsulinScale?
+    @Published private(set) var learner = WhoopLearner()
+    @Published private(set) var sessionLedger = WhoopSessionLedger()
+    @Published private(set) var diagnostics = WhoopDiagnosticsLog()
+    @Published private(set) var deliveryAudit = WhoopDeliveryAuditLog()
+    @Published var maxHeartRate: Int { didSet { defaults.set(maxHeartRate, forKey: Key.maxHeartRate) } }
+
+    /// Single latest-reading timestamp shared across Home and WHOOP details.
+    var lastBeat: Date? { lastValidReadingAt }
+    var pairedName: String? { defaults.string(forKey: Key.deviceName) }
+    var insulinLock: String? { gym.lock() }
+
+    /// Why the algorithm would ignore a cut right now, or nil when it would use one.
+    /// Trio divides sensitivity by any percentage override, and the logarithmic dynamic
+    /// ISF curve then multiplies by that sensitivity, so a cut would ask for more insulin
+    /// rather than less. The app refuses to act there, and this says so before a workout
+    /// rather than after one has been wasted.
+    var algorithmLock: String? {
+        guard let preferences = resolver.resolve(SettingsManager.self)?.preferences else { return nil }
+        guard !WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: preferences) else { return nil }
+        // The percentage is refused here, but a temp target is not, so say which of those is true
+        // rather than telling him the cut does nothing when it now would.
+        switch WhoopCutRoute.route(cut: max(1, learner.cut), mock: true, uploading: false, preferences: preferences) {
+        case .percentage,
+             .target:
+            return nil
+        case let .blocked(reason):
+            return "Insulin is unchanged because Dynamic ISF is set to its logarithmic curve, where a percentage cut would raise insulin instead of lowering it. A higher target would work instead, but \(reason.prefix(1).lowercased() + reason.dropFirst())"
+        }
+    }
+
+    private enum Key {
+        static let deviceID = "whoop.deviceID"
+        static let deviceName = "whoop.deviceName"
+        static let maxHeartRate = "whoop.maxHeartRate"
+        static let load = "whoop.load"
+        static let loadDay = "whoop.loadDay"
+        static let answer = "whoop.answer"
+        static let before = "whoop.before"
+        static let lastValidReadingAt = "whoop.lastValidReadingAt"
+        static let lastReconnectResult = "whoop.lastReconnectResult"
+    }
+
+    private static let restoreIdentifier = "mark-e.whoop.central"
+    private static let heartRateService = CBUUID(string: "180D")
+    private static let services = [heartRateService, CBUUID(string: WhoopProfile.four), CBUUID(string: WhoopProfile.five)]
+    private static let heartRateMeasurement = CBUUID(string: "2A37")
+
+    private let resolver: Resolver
+    private let gym: WhoopGymTarget
+    private let defaults: UserDefaults
+    let log = WhoopLog()
+    private var bpmsSinceLoop: [Int] = []
+    private var answerSinceLoop: String?
+    private var lastEffortBeat: Date?
+    private var hasConnectedBefore = false
+    private var freshnessTimer: Timer?
+    private var session = WhoopSession() {
+        didSet {
+            guard !isDemo, oldValue != session else { return }
+            if session.qualified {
+                defaults.set(try? JSONEncoder().encode(session), forKey: "whoop.qualifiedSession")
+            } else if oldValue.qualified {
+                defaults.removeObject(forKey: "whoop.qualifiedSession")
+            }
+        }
+    }
+
+    private var effort = WhoopEffort()
+    private var beatWindow = WhoopBeatWindow()
+    private var outage = WhoopOutage()
+    private static let outageID = "mark-e.whoop.outage"
+    private var monitoringStarted = false
+    private var retryTimer: Timer?
+    private var retryDelay: TimeInterval = 5
+    private var awaitingFirstSampleSince: Date?
+    private var central: CBCentralManager?
+    private var peripherals: [UUID: CBPeripheral] = [:]
+    private var connected: CBPeripheral?
+    private var demoTimer: Timer?
+    private var subscriptions = Set<AnyCancellable>()
+
+    init(resolver: Resolver, defaults: UserDefaults = .standard) {
+        self.resolver = resolver
+        self.defaults = defaults
+        gym = WhoopGymTarget(resolver: resolver)
+        maxHeartRate = defaults.integer(forKey: Key.maxHeartRate)
+        super.init()
+        defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey)
+        if let data = defaults.data(forKey: "whoop.qualifiedSession"),
+           let restored = try? JSONDecoder().decode(WhoopSession.self, from: data) { session = restored }
+        lastAnswer = defaults.string(forKey: Key.answer)
+        before = defaults.data(forKey: Key.before).flatMap { try? JSONDecoder().decode(WhoopInsulinSnapshot.self, from: $0) }
+        learner = defaults.data(forKey: WhoopLearner.key)
+            .flatMap { try? JSONDecoder().decode(WhoopLearner.self, from: $0) } ?? WhoopLearner()
+        sessionLedger = defaults.data(forKey: WhoopSessionLedger.defaultsKey)
+            .flatMap { try? JSONDecoder().decode(WhoopSessionLedger.self, from: $0) } ?? WhoopSessionLedger()
+        deliveryAudit = defaults.data(forKey: WhoopDeliveryAuditLog.defaultsKey)
+            .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
+        scale = defaults.data(forKey: WhoopInsulinScale.key)
+            .flatMap { try? JSONDecoder().decode(WhoopInsulinScale.self, from: $0) }
+        loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
+        lastValidReadingAt = defaults.object(forKey: Key.lastValidReadingAt) as? Date
+        lastReconnectResult = defaults.data(forKey: Key.lastReconnectResult)
+            .flatMap { try? JSONDecoder().decode(WhoopReconnectResult.self, from: $0) }
+        if CBManager.authorization == .denied || CBManager.authorization == .restricted {
+            bluetoothAvailability = .unauthorized
+        }
+        strapConnection = savedDeviceID == nil ? .notPaired : .reconnecting
+        if let name = pairedName {
+            status = "Waiting for \(name)."
+        }
+        syncFreshness()
+    }
+
+    deinit {
+        retryTimer?.invalidate()
+        freshnessTimer?.invalidate()
+        demoTimer?.invalidate()
+    }
+
+    /// Called once at launch, after Trio's own services exist.
+    func start() {
+        monitoringStarted = true
+        outage = WhoopOutage(scheduledFor: defaults.object(forKey: Self.outageID) as? Date)
+        resolver.resolve(APSManager.self)?.lastLoopDateSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.logLoop()
+                self?.refresh()
+            }
+            .store(in: &subscriptions)
+        Foundation.NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleAppResume() }
+            .store(in: &subscriptions)
+        Foundation.NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleAppResume() }
+            .store(in: &subscriptions)
+        if savedDeviceID != nil { startCentral() }
+        refresh()
+    }
+
+    /// One freshness and connectivity evaluation shared by Home and WHOOP details.
+    func connectivity(at now: Date = Date()) -> WhoopConnectivitySnapshot {
+        WhoopConnectivity.evaluate(
+            bluetooth: bluetoothAvailability,
+            connection: strapConnection,
+            heartRateUpdates: heartRateUpdates,
+            heartRate: heartRate,
+            lastValidReadingAt: lastValidReadingAt,
+            isDemo: isDemo,
+            now: now,
+            staleAfter: Self.staleAfter
+        )
+    }
+
+    func syncFreshness(at now: Date = Date()) {
+        freshnessTick = now
+        isStale = !connectivity(at: now).isFresh
+        if isStale, beatWindow.hasTiming {
+            beatWindow = WhoopBeatWindow()
+            sendsBeatTiming = false
+            hrv = nil
+        }
+        guard monitoringStarted else { return }
+        let monitoring = savedDeviceID != nil && !isDemo
+        let action = outage.update(monitoring: monitoring, lastSample: lastValidReadingAt, fresh: !isStale, now: now)
+        if let action {
+            let center = UNUserNotificationCenter.current()
+            defaults.set(outage.scheduledFor, forKey: Self.outageID)
+            switch action {
+            case .cancel:
+                center.removePendingNotificationRequests(withIdentifiers: [Self.outageID])
+                center.removeDeliveredNotifications(withIdentifiers: [Self.outageID])
+                diagnostics.record(.outageAlertCancelled, detail: "Outage alert cancelled", at: now)
+            case let .schedule(delay):
+                let content = UNMutableNotificationContent()
+                content.title = "WHOOP heart rate paused"
+                content.body = "Check Bluetooth and Heart Rate Broadcast. Mark-e will keep trying."
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+                diagnostics.record(.outageAlertScheduled, detail: "Scheduled outage alert", elapsedSeconds: delay, at: now)
+                center
+                    .add(UNNotificationRequest(
+                        identifier: Self.outageID,
+                        content: content,
+                        trigger: trigger
+                    )) { [weak self] error in
+                        guard error != nil else { return }
+                        DispatchQueue.main.async {
+                            guard let self, self.outage.scheduledFor != nil else { return }
+                            self.defaults.removeObject(forKey: Self.outageID)
+                            self.outage = WhoopOutage()
+                            self.diagnostics.record(.outageAlertFailed, detail: "Could not schedule outage alert", at: Date())
+                            self.recordReconnect("Could not schedule the WHOOP outage alert.")
+                        }
+                    }
+            }
+        }
+        // Re-discover a silent service without starting a second connection or polling a healthy strap.
+        guard monitoring, bluetoothAvailability == .poweredOn, !isScanning,
+              connected?.state == .connected, isStale
+        else {
+            retryTimer?.invalidate()
+            retryTimer = nil
+            retryDelay = 5
+            return
+        }
+        guard retryTimer == nil else { return }
+        retryTimer = Timer.scheduledTimer(withTimeInterval: retryDelay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.retryTimer = nil
+            guard !self.isDemo, !self.isScanning, self.bluetoothAvailability == .poweredOn,
+                  let device = self.connected, device.identifier == self.savedDeviceID,
+                  device.state == .connected, !self.connectivity().isFresh else { return }
+            let usedDelay = self.retryDelay
+            self.retryDelay = min(120, self.retryDelay * 2)
+            self.diagnostics.record(
+                .discoveryRetry,
+                detail: "Silent link service rediscovery",
+                elapsedSeconds: usedDelay,
+                at: Date()
+            )
+            device.discoverServices(Self.services)
+            self.syncFreshness()
+        }
+    }
+
+    private func scheduleFreshnessTimer(from readingDate: Date) {
+        freshnessTimer?.invalidate()
+        let remaining = max(1, Self.staleAfter - Date().timeIntervalSince(readingDate) + 0.5)
+        freshnessTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+            self?.syncFreshness()
+        }
+    }
+
+    private func recordReconnect(_ message: String, at date: Date = Date()) {
+        let result = WhoopReconnectResult(date: date, message: message)
+        lastReconnectResult = result
+        guard !isDemo else { return }
+        defaults.set(try? JSONEncoder().encode(result), forKey: Key.lastReconnectResult)
+    }
+
+    private func logLoop() {
+        defer {
+            bpmsSinceLoop = []
+            answerSinceLoop = nil
+        }
+        guard !isDemo, let line = WhoopLog.line(
+            date: Date(), bpms: bpmsSinceLoop, load: loadToday, hrv: connectivity().isFresh ? hrv : nil, answer: answerSinceLoop
+        ) else { return }
+        do {
+            try log.append(line)
+        } catch {
+            note = "Could not save the heart rate log: \(error.localizedDescription)"
+        }
+    }
+
+    /// The percentage the algorithm is using now.
+    var percentNow: Int { WhoopInsulinScale.current(defaults) }
+
+    private func save(_ scale: WhoopInsulinScale?) {
+        self.scale = scale
+        defaults.set(scale.flatMap { try? JSONEncoder().encode($0) }, forKey: WhoopInsulinScale.key)
+        if scale == nil { defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey) }
+    }
+
+    /// Tells the algorithm the cut is still allowed. Without this it falls back to 100 within 11 minutes.
+    /// While Trio is still starting nothing is confirmed, and nothing is thrown away either.
+    private func confirmSafety() {
+        guard scale != nil else { return }
+        guard resolver.resolve(SettingsManager.self)?.settings != nil,
+              resolver.resolve(DeviceDataManager.self)?.pumpManager != nil
+        else {
+            defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey)
+            return
+        }
+        if let lock = insulinLock {
+            save(nil)
+            note = lock
+        } else {
+            defaults.set(Date(), forKey: WhoopInsulinScale.confirmedKey)
+        }
+    }
+
+    private func save(_ learner: WhoopLearner) {
+        self.learner = learner
+        defaults.set(try? JSONEncoder().encode(learner), forKey: WhoopLearner.key)
+    }
+
+    private func save(_ ledger: WhoopSessionLedger) {
+        sessionLedger = ledger
+        guard !isDemo else { return }
+        defaults.set(try? JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+    }
+
+    private func recordDelivery(_ receipt: WhoopDeliveryReceipt) {
+        guard !isDemo else {
+            deliveryAudit.append(receipt)
+            return
+        }
+        WhoopDeliveryAuditLog.record(receipt, in: defaults)
+        deliveryAudit = defaults.data(forKey: WhoopDeliveryAuditLog.defaultsKey)
+            .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
+    }
+
+    /// Reconciles synced or imported WHOOP workouts into the durable W3 session ledger without altering dosing.
+    func syncWorkouts(_ workouts: [WhoopWorkoutRecord]) {
+        var copy = sessionLedger
+        guard copy.sync(workouts: workouts) else { return }
+        save(copy)
+    }
+
+    /// Corrects or dismisses a recorded session by its stable local ID.
+    func correctSession(localID: UUID, label: WhoopActivityLabel, at date: Date = Date()) {
+        var copy = sessionLedger
+        copy.applyCorrection(localID: localID, label: label, at: date)
+        save(copy)
+    }
+
+    /// Resolves an ambiguous local session by binding it to a selected WHOOP workout ID.
+    func bindSession(localID: UUID, to whoopID: String) {
+        var copy = sessionLedger
+        guard copy.bind(localID: localID, to: whoopID) else { return }
+        save(copy)
+    }
+
+    /// Puts the last lesson back and restores the cut.
+    func undo(_ lesson: WhoopLearner.Lesson) {
+        var copy = learner
+        copy.undo(lesson)
+        save(copy)
+    }
+
+    /// Starts the cut after a workout. Called once heart rate has settled.
+    private func workoutEnded(at end: Date, localID: UUID? = nil, startedAt: Date? = nil) {
+        guard !isDemo else { return }
+        let detectedLabel = pendingSessionLabel
+        if let localID, let startedAt, end > startedAt {
+            var copy = sessionLedger
+            copy.recordDetection(localID: localID, start: startedAt, end: end, label: detectedLabel)
+            pendingSessionLabel = nil
+            save(copy)
+        }
+        guard insulinLock == nil else { return }
+        // What the session was, and whether it follows another, decides how much of the learned cut
+        // applies. His own replay found isolated walks carried no extra risk, so they get none.
+        let label = localID
+            .flatMap { id in sessionLedger.sessions.first { $0.localID == id }?.resolvedLabel }
+            ?? detectedLabel ?? .unknown
+        let priorEnds = sessionLedger.sessions
+            .filter { $0.localID != localID }
+            .compactMap(\.effectiveEnd)
+        let isRepeat = WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: priorEnds)
+        let cut = WhoopCutPolicy.cut(from: learner.cut, label: label, isRepeatInCluster: isRepeat)
+        guard cut > 0 else { return }
+        let reason = WhoopCutPolicy.reason(label: label, isRepeatInCluster: isRepeat, cut: cut)
+        // insulinLock passing above already established the simulated pump and uploads being off.
+        switch WhoopCutRoute.route(
+            cut: cut,
+            mock: true,
+            uploading: false,
+            preferences: resolver.resolve(SettingsManager.self)?.preferences
+        ) {
+        case let .percentage(percent):
+            save(WhoopInsulinScale(percent: WhoopInsulinScale.highest - percent, workoutEnd: end, reason: reason))
+        case let .target(target, delivers):
+            startCutTarget(target: target, delivers: delivers, reason: reason)
+        case let .blocked(why):
+            note = why
+            recordDelivery(WhoopDeliveryReceipt(action: "cut", stage: .blocked, detail: why))
+        }
+    }
+
+    /// Delivers the cut as a temp target, for the modes where a percentage would raise insulin.
+    ///
+    /// Learning still rides on the percentage path: `learnIfDue` watches a saved `WhoopInsulinScale`
+    /// and there is none here, so a cut delivered this way teaches the learner nothing yet. Phase 3
+    /// collects its evidence on Sigmoid, where the percentage is used, so this does not hold that
+    /// up, but it does mean the Logarithmic route cannot improve itself until learning is extended.
+    private func startCutTarget(target: Decimal, delivers: Double, reason: String) {
+        let mgdl = Double(truncating: target as NSNumber)
+        let detail = "\(reason) Target \(target.formatted()) mg/dL, about \(Int(delivers.rounded()))% less insulin."
+        recordDelivery(WhoopDeliveryReceipt(action: "cut_target", stage: .requested, targetMGDL: mgdl, detail: detail))
+        Task { @MainActor in
+            do {
+                guard try await self.gym.running() == nil else {
+                    self.note = "A temp target was already running, so the WHOOP cut was not applied."
+                    self.recordDelivery(WhoopDeliveryReceipt(
+                        action: "cut_target", stage: .blocked, targetMGDL: mgdl,
+                        detail: "Another temp target was already running."
+                    ))
+                    return
+                }
+                try await self.gym.start(
+                    minutes: Decimal(WhoopInsulinScale.hours * 60),
+                    target: target
+                ) { self.insulinLock == nil }
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "cut_target", stage: .enacted, targetMGDL: mgdl, detail: detail
+                ))
+            } catch {
+                self.note = error.localizedDescription
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "cut_target", stage: .failed, targetMGDL: mgdl, detail: error.localizedDescription
+                ))
+            }
+            self.refresh()
+        }
+    }
+
+    private var pendingSessionLabel: WhoopActivityLabel?
+
+    /// Once a cut has run its course, looks at what glucose did and moves the cut one step.
+    private func learnIfDue() async throws {
+        guard let scale, Date() >= scale.end, insulinLock == nil else { return }
+        let readings = try await glucose(from: scale.workoutEnd, to: scale.end)
+        guard self.scale == scale, insulinLock == nil else { return }
+        save(nil)
+        guard let values = WhoopWindow.values(readings, since: scale.workoutEnd),
+              let lowest = values.min(), let highest = values.max()
+        else {
+            note = "Skipped learning because glucose coverage was incomplete."
+            return
+        }
+        let dosed = try await insulin(from: scale.workoutEnd, to: scale.end)
+        // Evan's insulin is Lyumjev, which peaks far earlier than Trio's 75-minute default, so the
+        // estimate has to use his own peak or it credits every dose with less action than it had.
+        let peak = resolver.resolve(SettingsManager.self)
+            .map { Double(truncating: $0.preferences.insulinPeakTime as NSNumber) }
+        guard let needed = WhoopLearner.neededCut(
+            glucose: readings.map { (date: $0.0, value: $0.1) },
+            doses: dosed.doses,
+            sensitivity: dosed.sensitivity,
+            curve: peak.map { WhoopInsulinCurve(peak: $0) } ?? .standard
+        ) else {
+            note = "Skipped learning because the insulin record for those hours was incomplete."
+            return
+        }
+        _ = (lowest, highest)
+        var copy = learner
+        copy.learn(from: scale.workoutEnd, needed: needed)
+        save(copy)
+    }
+
+    /// Glucose Trio stored for this window. With Nightscout as the source, this is the user's real glucose.
+    /// The insulin Trio actually asked for in a window, and the sensitivity it used.
+    ///
+    /// Each loop's temp basal covers the five minutes until the next one, so the rate is turned
+    /// into units over that gap rather than assumed. Only insulin given inside the window counts,
+    /// because that is all a cut running in the window could have taken away.
+    private func insulin(from: Date, to: Date) async throws
+        -> (doses: [(date: Date, units: Double)], sensitivity: Double)
+    {
+        let context = CoreDataStack.shared.newTaskContext()
+        return try await context.perform {
+            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
+            request.predicate = NSPredicate(format: "timestamp >= %@ AND timestamp <= %@", from as NSDate, to as NSDate)
+            request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: true)]
+            let rows = try context.fetch(request)
+            var doses: [(date: Date, units: Double)] = []
+            var sensitivities: [Double] = []
+            for (index, row) in rows.enumerated() {
+                guard let date = row.timestamp else { continue }
+                let next = index + 1 < rows.count ? rows[index + 1].timestamp ?? to : to
+                let minutes = min(max(next.timeIntervalSince(date) / 60, 0), 30)
+                let rate = (row.rate ?? 0) as Decimal
+                let smb = (row.smbToDeliver ?? 0) as Decimal
+                let units = Double(truncating: rate as NSNumber) * minutes / 60
+                    + Double(truncating: smb as NSNumber)
+                if units > 0 { doses.append((date: date, units: units)) }
+                if let isf = row.insulinSensitivity, isf.doubleValue > 0 { sensitivities.append(isf.doubleValue) }
+            }
+            let sensitivity = sensitivities.isEmpty ? 0 : sensitivities.reduce(0, +) / Double(sensitivities.count)
+            return (doses, sensitivity)
+        }
+    }
+
+    private func glucose(from: Date, to: Date) async throws -> [(Date, Double)] {
+        let context = CoreDataStack.shared.newTaskContext()
+        return try await context.perform {
+            let request = GlucoseStored.fetchRequest() as NSFetchRequest<GlucoseStored>
+            request.predicate = NSPredicate(format: "date >= %@ AND date <= %@", from as NSDate, to as NSDate)
+            return try context.fetch(request).compactMap { row -> (Date, Double)? in
+                guard let date = row.date else { return nil }
+                return (date, Double(row.glucose))
+            }
+        }
+    }
+
+    static func isStale(lastBeat: Date?, now: Date = Date()) -> Bool {
+        !WhoopConnectivity.isFresh(lastValidReadingAt: lastBeat, now: now, staleAfter: staleAfter)
+    }
+
+    /// No answer means the automatic start.
+    static func mayStartGym(answer: WhoopAnswer?, stale: Bool, lock: String?) -> Bool {
+        (answer ?? .cardio) == .cardio && !stale && lock == nil
+    }
+
+    /// Lifting or Neither undoes the automatic start, but never a Gym that was running before the question.
+    static func undoesGym(answer: WhoopAnswer, asked: Date?, gymStart: Date) -> Bool {
+        guard answer != .cardio, let asked else { return false }
+        return gymStart >= asked
+    }
+
+    /// Runs after every Trio loop, on app resume, and each few seconds while the WHOOP screen is open.
+    func refresh(at now: Date = Date()) {
+        syncFreshness(at: now)
+        let activeID = session.localID
+        let activeStart = session.startedAt
+        if let end = session.expire(at: now) {
+            questionAsked = nil
+            workoutEnded(at: end, localID: activeID, startedAt: activeStart)
+        }
+        confirmSafety()
+        Task { @MainActor in
+            do {
+                try await learnIfDue()
+                try await gym.keepOffNightscout()
+                running = try await gym.running()
+                guard let running, running.isWhoopGym else { return }
+                after = try await determination(after: running.start)
+                // An early target holds insulin back for a session that has not happened yet, so
+                // stop waiting once it is clearly not coming. The target's own duration expires it
+                // too, for the case where the app never wakes to run this.
+                if running.isEarlyGym,
+                   let reason = WhoopPreGym.expiry(
+                       startedAt: running.start,
+                       now: Date(),
+                       workoutStarted: activeStart != nil
+                   )
+                {
+                    try await gym.cancel()
+                    self.running = nil
+                    note = reason
+                    recordDelivery(WhoopDeliveryReceipt(
+                        action: "gym_cancel",
+                        stage: .cancelled,
+                        targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                        detail: reason
+                    ))
+                    return
+                }
+                // Ask the whole lock, not just the pump: turning Nightscout upload on while the
+                // target runs used to leave it running, where another Trio could import it.
+                if let reason = gym.lock() {
+                    try await gym.cancel()
+                    self.running = nil
+                    note = reason + " WHOOP Gym was cancelled."
+                    recordDelivery(WhoopDeliveryReceipt(
+                        action: "gym_cancel",
+                        stage: .blocked,
+                        targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                        detail: reason
+                    ))
+                }
+            } catch {
+                note = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: Answers
+
+    func answer(_ answer: WhoopAnswer) {
+        let asked = questionAsked
+        questionAsked = nil
+        lastAnswer = answer.rawValue
+        answerSinceLoop = answer.rawValue
+        pendingSessionLabel = WhoopActivityLabel(answer: answer)
+        defaults.set(answer.rawValue, forKey: Key.answer)
+        if !isDemo, let start = session.startedAt {
+            var copy = sessionLedger
+            let end = max(start.addingTimeInterval(60), lastEffortBeat ?? start.addingTimeInterval(60))
+            copy.recordDetection(localID: session.localID, start: start, end: end)
+            copy.applyCorrection(localID: session.localID, label: WhoopActivityLabel(answer: answer), at: Date())
+            save(copy)
+        }
+        guard answer != .cardio else { return startGym(answer: answer) }
+        if answer == .neither { session.reject() }
+        change {
+            guard let running = try await self.gym.running(), running.isWhoopGym,
+                  Self.undoesGym(answer: answer, asked: asked, gymStart: running.start) else { return }
+            try await self.gym.cancel()
+        }
+    }
+
+    private func startGym(answer: WhoopAnswer?) {
+        let stale = !connectivity(at: Date()).isFresh
+        let lock = insulinLock
+        guard Self.mayStartGym(answer: answer, stale: stale, lock: lock) else {
+            let reason = stale ? "Heart rate is out of date. Insulin is unchanged." : (lock ?? "Locked")
+            note = reason
+            recordDelivery(WhoopDeliveryReceipt(action: "gym_start", stage: .blocked, targetMGDL: 130, detail: reason))
+            return
+        }
+        change {
+            guard try await self.gym.running()?.isWhoopGym != true else { return }
+            let snapshot = try await self.determination(after: nil)
+            self.recordDelivery(WhoopDeliveryReceipt(
+                action: "gym_start",
+                stage: .requested,
+                targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                rateUPerHr: snapshot?.basalRate,
+                smbUnits: snapshot?.smallBolus,
+                whoopScalePercent: self.percentNow,
+                detail: "Requested WHOOP Gym target"
+            ))
+            do {
+                try await self.gym.start {
+                    self.insulinLock == nil && self.connectivity(at: Date()).isFresh
+                }
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "gym_start",
+                    stage: .enacted,
+                    targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                    whoopScalePercent: self.percentNow,
+                    detail: "WHOOP Gym target activated in Core Data"
+                ))
+            } catch {
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "gym_start",
+                    stage: .failed,
+                    targetMGDL: Double(truncating: WhoopGymTarget.target as NSNumber),
+                    detail: error.localizedDescription
+                ))
+                throw error
+            }
+            self.before = snapshot
+            self.after = nil
+            self.defaults.set(try? JSONEncoder().encode(snapshot), forKey: Key.before)
+        }
+    }
+
+    /// Evan says a session is coming, so the target goes on before it starts. A cut that only
+    /// reacts to a finished workout cannot take back insulin already delivered.
+    ///
+    /// Unlike the automatic start this does not require a fresh heart rate, because he is telling
+    /// the app himself rather than the strap inferring it. It still obeys the insulin lock, and the
+    /// target it sets is the ordinary WHOOP Gym target, so every other guard applies unchanged.
+    func startEarlyGym() {
+        let target = Double(truncating: WhoopGymTarget.target as NSNumber)
+        if let lock = insulinLock {
+            note = lock
+            recordDelivery(WhoopDeliveryReceipt(action: "gym_start_early", stage: .blocked, targetMGDL: target, detail: lock))
+            return
+        }
+        change {
+            guard try await self.gym.running()?.isWhoopGym != true else {
+                self.note = "A WHOOP Gym target is already running."
+                return
+            }
+            self.recordDelivery(WhoopDeliveryReceipt(
+                action: "gym_start_early",
+                stage: .requested,
+                targetMGDL: target,
+                whoopScalePercent: self.percentNow,
+                detail: "Requested an early WHOOP Gym target"
+            ))
+            do {
+                try await self.gym.start(minutes: WhoopPreGym.minutes) { self.insulinLock == nil }
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "gym_start_early",
+                    stage: .enacted,
+                    targetMGDL: target,
+                    whoopScalePercent: self.percentNow,
+                    detail: "Early WHOOP Gym target set for \(Int(truncating: WhoopPreGym.minutes as NSNumber)) minutes"
+                ))
+            } catch {
+                self.recordDelivery(WhoopDeliveryReceipt(
+                    action: "gym_start_early",
+                    stage: .failed,
+                    targetMGDL: target,
+                    detail: error.localizedDescription
+                ))
+                throw error
+            }
+        }
+    }
+
+    func cancelGym() {
+        session.reject()
+        change {
+            try await self.gym.cancel()
+            self.recordDelivery(WhoopDeliveryReceipt(
+                action: "gym_cancel",
+                stage: .cancelled,
+                detail: "WHOOP Gym target cancelled"
+            ))
+        }
+    }
+
+    private func change(_ action: @escaping @MainActor() async throws -> Void) {
+        guard !isBusy else { return }
+        isBusy = true
+        note = nil
+        Task { @MainActor in
+            do {
+                try await action()
+            } catch {
+                note = error.localizedDescription
+            }
+            isBusy = false
+            refresh()
+        }
+    }
+
+    /// The newest determination, or the first one that used the WHOOP Gym target since `start`.
+    /// Trio's first recalculation after a change can still read the old target.
+    private func determination(after start: Date?) async throws -> WhoopInsulinSnapshot? {
+        let context = CoreDataStack.shared.newTaskContext()
+        return try await context.perform {
+            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
+            request.fetchLimit = 1
+            request.sortDescriptors = [NSSortDescriptor(key: "deliverAt", ascending: start != nil)]
+            if let start {
+                request.predicate = NSPredicate(
+                    format: "deliverAt >= %@ AND currentTarget == %@",
+                    start as NSDate,
+                    WhoopGymTarget.target as NSDecimalNumber
+                )
+            }
+            return try context.fetch(request).first.flatMap(WhoopInsulinSnapshot.init)
+        }
+    }
+
+    // MARK: Readings
+
+    func handleReading(_ reading: HeartRateReading, at date: Date = Date()) {
+        receive(reading, at: date)
+    }
+
+    private func receive(_ reading: HeartRateReading, at date: Date = Date()) {
+        let expiringID = session.localID
+        let expiringStart = session.startedAt
+        if let end = session.expire(at: date) { workoutEnded(at: end, localID: expiringID, startedAt: expiringStart) }
+        if let lastEffortBeat, !(0 ... 60).contains(date.timeIntervalSince(lastEffortBeat)) {
+            // Preserve a qualified session across a brief >60s hiccup so `expire(at:)` can finish it cleanly.
+            clearReadings(disconnected: session.qualified, clearLastValidReading: false)
+        }
+        heartRate = reading.bpm
+        bpmsSinceLoop.append(reading.bpm)
+        lastEffortBeat = date
+        lastValidReadingAt = date
+        if !isDemo {
+            defaults.set(date, forKey: Key.lastValidReadingAt)
+            if let since = awaitingFirstSampleSince {
+                awaitingFirstSampleSince = nil
+                let latency = max(0, date.timeIntervalSince(since))
+                diagnostics.record(
+                    .firstFreshReading,
+                    detail: "First fresh sample after connect",
+                    elapsedSeconds: latency,
+                    at: date
+                )
+            }
+            diagnostics.noteBeatIntervals(!reading.beatSeconds.isEmpty, at: date)
+        }
+        if status != "Receiving heart rate.", !isDemo {
+            status = "Receiving heart rate."
+        }
+        syncFreshness(at: date)
+        scheduleFreshnessTimer(from: date)
+        beatWindow.append(reading.beatSeconds, at: date)
+        sendsBeatTiming = beatWindow.hasTiming
+        hrv = beatWindow.milliseconds
+        if effort.add(bpm: reading.bpm, at: date) {
+            questionAsked = date
+            startGym(answer: nil)
+        }
+        if let average = effort.finishedMinute {
+            addLoad(average, at: date)
+            guard !isDemo else { return }
+            let sessionID = session.localID
+            let sessionStart = session.startedAt
+            let end = session.finishMinute(average, at: date)
+            if session.isIdle { questionAsked = nil }
+            if let end {
+                questionAsked = nil
+                workoutEnded(at: end, localID: sessionID, startedAt: sessionStart)
+            }
+        }
+    }
+
+    private func addLoad(_ average: Double, at date: Date) {
+        let day = Self.day(date)
+        if !isDemo, defaults.string(forKey: Key.loadDay) != day { loadToday = 0 }
+        loadToday += WhoopScore.loadPerMinute(bpm: average, maxHeartRate: maxHeartRate)
+        guard !isDemo else { return } // the demo's load is never saved
+        defaults.set(day, forKey: Key.loadDay)
+        defaults.set(loadToday, forKey: Key.load)
+    }
+
+    private static func day(_ date: Date = Date()) -> String {
+        let parts = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return "\(parts.year ?? 0)-\(parts.month ?? 0)-\(parts.day ?? 0)"
+    }
+
+    private func clearReadings(disconnected: Bool = false, clearLastValidReading: Bool = false) {
+        freshnessTimer?.invalidate()
+        freshnessTimer = nil
+        heartRate = nil
+        lastEffortBeat = nil
+        if clearLastValidReading {
+            lastValidReadingAt = nil
+            defaults.removeObject(forKey: Key.lastValidReadingAt)
+        }
+        hrv = nil
+        sendsBeatTiming = false
+        beatWindow = WhoopBeatWindow()
+        bpmsSinceLoop = []
+        effort = WhoopEffort()
+        if !disconnected || !session.qualified { session = WhoopSession() }
+        answerSinceLoop = nil
+        questionAsked = nil
+        loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
+        syncFreshness()
+    }
+
+    // MARK: Demo
+
+    #if targetEnvironment(simulator)
+        /// Made-up beats, because the simulator has no Bluetooth. Starts 11 minutes into a workout.
+        func startDemo() {
+            demoTimer?.invalidate()
+            forgetConnection()
+            clearReadings(clearLastValidReading: true)
+            isDemo = true
+            strapConnection = .demo
+            heartRateUpdates = .enabled
+            status = "Demo heart rate. Not from a strap."
+            let now = Date()
+            for second in stride(from: -11 * 60, through: 0, by: 10) {
+                receive(HeartRateReading(bpm: 150), at: now.addingTimeInterval(Double(second)))
+            }
+            demoTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                self?.receive(HeartRateReading(bpm: Int.random(in: 146 ... 154)))
+            }
+        }
+
+        /// Stops sending beats, so the data goes stale while connected.
+        func stopDemoBeats() {
+            demoTimer?.invalidate()
+            demoTimer = nil
+            status = "Demo beats paused. Strap still shown as connected."
+            syncFreshness()
+        }
+    #endif
+
+    // MARK: Bluetooth
+
+    private var savedDeviceID: UUID? { defaults.string(forKey: Key.deviceID).flatMap(UUID.init) }
+
+    func scan() {
+        demoTimer?.invalidate()
+        if isDemo {
+            isDemo = false
+            clearReadings(clearLastValidReading: true)
+            strapConnection = savedDeviceID == nil ? .notPaired : .reconnecting
+            heartRateUpdates = .notConnected
+        }
+        nearby = []
+        isScanning = true
+        startCentral()
+    }
+
+    func stopScan() {
+        guard isScanning else { return }
+        isScanning = false
+        if central?.state == .poweredOn { central?.stopScan() }
+        if let name = pairedName {
+            if connected?.state == .connected {
+                strapConnection = .connected
+                status = heartRate != nil ? "Receiving heart rate." : "Waiting for heart rate from \(name)."
+            } else if central?.state == .poweredOn {
+                connectSaved(retrying: hasConnectedBefore)
+            } else {
+                status = "Waiting for \(name)."
+            }
+        } else {
+            strapConnection = .notPaired
+            status = "No WHOOP connected."
+        }
+        syncFreshness()
+    }
+
+    func pair(_ device: Device) {
+        stopScan()
+        forgetConnection()
+        clearReadings(clearLastValidReading: true)
+        hasConnectedBefore = false
+        lastReconnectResult = nil
+        defaults.removeObject(forKey: Key.lastReconnectResult)
+        defaults.set(device.id.uuidString, forKey: Key.deviceID)
+        defaults.set(device.name, forKey: Key.deviceName)
+        strapConnection = .connecting
+        heartRateUpdates = .notConnected
+        connectSaved(retrying: false)
+    }
+
+    func forget() {
+        demoTimer?.invalidate()
+        isDemo = false
+        stopScan()
+        forgetConnection()
+        clearReadings(clearLastValidReading: true)
+        hasConnectedBefore = false
+        lastReconnectResult = nil
+        defaults.removeObject(forKey: Key.lastReconnectResult)
+        defaults.removeObject(forKey: Key.deviceID)
+        defaults.removeObject(forKey: Key.deviceName)
+        strapConnection = .notPaired
+        heartRateUpdates = .notConnected
+        status = "No WHOOP connected."
+        syncFreshness()
+    }
+
+    func retryConnection() {
+        guard !isDemo, savedDeviceID != nil else { return }
+        if central == nil {
+            startCentral()
+            return
+        }
+        guard bluetoothAvailability == .poweredOn else {
+            syncFreshness()
+            return
+        }
+        if let peripheral = connected, peripheral.state == .connected {
+            strapConnection = .connected
+            if !heartRateUpdates.isEnabled {
+                heartRateUpdates = .enabling
+                recordReconnect("Connected, re-checking heart rate service.")
+                peripheral.discoverServices(Self.services)
+            }
+            syncFreshness()
+            return
+        }
+        recordReconnect("Manual reconnect requested.")
+        connectSaved(retrying: true)
+    }
+
+    func handleAppResume(at now: Date = Date()) {
+        if let central {
+            applyBluetoothAvailability(Self.availability(from: central.state), at: now)
+            if central.state == .poweredOn, savedDeviceID != nil, !isDemo, !isScanning {
+                if let peripheral = connected, peripheral.state == .connected {
+                    strapConnection = .connected
+                    if !heartRateUpdates.isEnabled {
+                        heartRateUpdates = .enabling
+                        peripheral.discoverServices(Self.services)
+                    }
+                } else if connected == nil || connected?.state == .disconnected {
+                    connectSaved(retrying: true, reason: "App resumed. Reconnecting.")
+                }
+            }
+        }
+        refresh(at: now)
+    }
+
+    func applyBluetoothAvailability(_ availability: WhoopBluetoothAvailability, at now: Date = Date()) {
+        let previous = bluetoothAvailability
+        bluetoothAvailability = availability
+        if previous != availability, !isDemo {
+            diagnostics.record(.bluetoothState, detail: availability.label, at: now)
+        }
+        switch availability {
+        case .poweredOn:
+            if previous == .poweredOff, savedDeviceID != nil, !isDemo {
+                recordReconnect("Bluetooth turned back on. Reconnecting.", at: now)
+            }
+        case .unsupported:
+            clearReadings(disconnected: true)
+            strapConnection = savedDeviceID == nil ? .notPaired : .disconnected
+            heartRateUpdates = .notConnected
+            status = "This device has no Bluetooth."
+            if previous != .unsupported { recordReconnect("Bluetooth unsupported on this device.", at: now) }
+        case .unauthorized:
+            clearReadings(disconnected: true)
+            strapConnection = savedDeviceID == nil ? .notPaired : .disconnected
+            heartRateUpdates = .notConnected
+            status = "Allow Bluetooth for this app in iPhone Settings."
+            if previous != .unauthorized { recordReconnect("Bluetooth permission denied.", at: now) }
+        case .poweredOff:
+            clearReadings(disconnected: true)
+            strapConnection = savedDeviceID == nil ? .notPaired : .disconnected
+            heartRateUpdates = .notConnected
+            status = "Bluetooth is off."
+            if previous != .poweredOff { recordReconnect("Bluetooth turned off.", at: now) }
+        case .starting:
+            clearReadings(disconnected: true)
+            strapConnection = savedDeviceID == nil ? .notPaired : .reconnecting
+            heartRateUpdates = .notConnected
+            status = "Bluetooth is starting."
+        }
+        syncFreshness(at: now)
+    }
+
+    func handleConnected(at now: Date = Date()) {
+        let wasReconnect = hasConnectedBefore
+        hasConnectedBefore = true
+        strapConnection = .connected
+        heartRateUpdates = .enabling
+        awaitingFirstSampleSince = now
+        let name = pairedName ?? "WHOOP"
+        status = "Waiting for heart rate from \(name)."
+        if !isDemo {
+            diagnostics.record(.connected, detail: wasReconnect ? "Reconnected" : "Connected", at: now)
+        }
+        recordReconnect(wasReconnect ? "Reconnected automatically to \(name)." : "Connected to \(name).", at: now)
+        syncFreshness(at: now)
+    }
+
+    func handleDisconnected(errorDescription: String?, willRetry: Bool, at now: Date = Date()) {
+        awaitingFirstSampleSince = nil
+        clearReadings(disconnected: true)
+        heartRateUpdates = .notConnected
+        let name = pairedName ?? "WHOOP"
+        strapConnection = savedDeviceID == nil ? .notPaired : (willRetry ? .reconnecting : .disconnected)
+        let detail = errorDescription.map { " (\($0))" } ?? ""
+        if !isDemo {
+            diagnostics.record(.disconnected, detail: errorDescription ?? "Link lost", at: now)
+        }
+        if willRetry {
+            status = "Reconnecting to \(name)."
+            recordReconnect("Link lost\(detail). Retrying automatically.", at: now)
+        } else {
+            status = "Disconnected from \(name)."
+            recordReconnect("Disconnected\(detail).", at: now)
+        }
+        syncFreshness(at: now)
+    }
+
+    func handleHeartRateUpdates(_ updates: WhoopHeartRateUpdates, at now: Date = Date()) {
+        heartRateUpdates = updates
+        let name = pairedName ?? "WHOOP"
+        switch updates {
+        case .enabled:
+            status = heartRate != nil ? "Receiving heart rate." : "Waiting for heart rate from \(name)."
+            recordReconnect("Heart rate updates enabled.", at: now)
+        case .disabled:
+            status = "Heart rate updates turned off on \(name)."
+            recordReconnect("Heart rate updates disabled.", at: now)
+        case .serviceMissing:
+            status = "\(name) has no heart rate service. Enable Heart Rate Broadcast and reconnect."
+            recordReconnect("Connected, but heart rate service missing.", at: now)
+        case let .failed(reason):
+            status = "Could not read heart rate: \(reason)"
+            recordReconnect("Heart rate updates failed: \(reason).", at: now)
+        case .enabling,
+             .notConnected:
+            break
+        }
+        syncFreshness(at: now)
+    }
+
+    private func forgetConnection() {
+        guard let old = connected else { return }
+        profile = "No service detected"
+        connected = nil
+        central?.cancelPeripheralConnection(old)
+    }
+
+    private func startCentral() {
+        if central == nil {
+            central = CBCentralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier]
+            )
+        } else {
+            bluetoothReady()
+        }
+    }
+
+    private static func availability(from state: CBManagerState) -> WhoopBluetoothAvailability {
+        switch state {
+        case .poweredOn: return .poweredOn
+        case .poweredOff: return .poweredOff
+        case .unauthorized: return .unauthorized
+        case .unsupported: return .unsupported
+        default: return .starting
+        }
+    }
+
+    private func bluetoothReady() {
+        guard let central, central.state == .poweredOn else { return }
+        if isScanning {
+            status = "Looking for heart rate devices."
+            // A strap the WHOOP app already holds does not show up in a scan.
+            central.retrieveConnectedPeripherals(withServices: Self.services).forEach { found($0, name: nil) }
+            central.scanForPeripherals(withServices: Self.services)
+        } else {
+            connectSaved(retrying: hasConnectedBefore)
+        }
+    }
+
+    private func connectSaved(retrying: Bool, reason: String? = nil) {
+        guard let central, central.state == .poweredOn, let id = savedDeviceID else { return }
+        guard let peripheral = peripherals[id] ?? central.retrievePeripherals(withIdentifiers: [id]).first else {
+            strapConnection = .disconnected
+            heartRateUpdates = .notConnected
+            status = "Your iPhone no longer recognizes this WHOOP. Pair it again."
+            recordReconnect("Saved WHOOP no longer recognized by iPhone.")
+            syncFreshness()
+            return
+        }
+        peripherals[id] = peripheral
+        connected = peripheral
+        peripheral.delegate = self
+        if peripheral.state == .connected {
+            strapConnection = .connected
+            if !heartRateUpdates.isEnabled {
+                heartRateUpdates = .enabling
+                peripheral.discoverServices(Self.services)
+            }
+            syncFreshness()
+            return
+        }
+        strapConnection = retrying ? .reconnecting : .connecting
+        heartRateUpdates = .notConnected
+        status = "Waiting for \(pairedName ?? "WHOOP"). Turn on Heart Rate Broadcast in the WHOOP app."
+        if let reason { recordReconnect(reason) }
+        syncFreshness()
+        // Never times out, so iOS reconnects when the strap comes back, even in the background.
+        if peripheral.state == .disconnected { central.connect(peripheral) }
+    }
+
+    private func found(_ peripheral: CBPeripheral, name: String?) {
+        guard !nearby.contains(where: { $0.id == peripheral.identifier }) else { return }
+        peripherals[peripheral.identifier] = peripheral
+        nearby.append(Device(id: peripheral.identifier, name: name ?? peripheral.name ?? "Unnamed heart rate device"))
+    }
+}
+
+extension WhoopService: CBCentralManagerDelegate, CBPeripheralDelegate {
+    func centralManager(_: CBCentralManager, willRestoreState dict: [String: Any]) {
+        guard let id = savedDeviceID,
+              let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?
+              .first(where: { $0.identifier == id })
+        else { return }
+        peripherals[id] = restored
+        connected = restored
+        restored.delegate = self
+        if restored.state == .connected {
+            hasConnectedBefore = true
+            strapConnection = .connected
+            let hrChar = restored.services?
+                .first(where: { $0.uuid == Self.heartRateService })?
+                .characteristics?
+                .first(where: { $0.uuid == Self.heartRateMeasurement })
+            heartRateUpdates = hrChar?.isNotifying == true ? .enabled : .enabling
+            diagnostics.record(.backgroundRestore, detail: "Restored connected peripheral", at: Date())
+            recordReconnect("Restored connection in background.")
+        } else {
+            strapConnection = .reconnecting
+            heartRateUpdates = .notConnected
+            diagnostics.record(.backgroundRestore, detail: "Restored pending reconnect", at: Date())
+            recordReconnect("Restored pending reconnect in background.")
+        }
+        syncFreshness()
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let availability = Self.availability(from: central.state)
+        applyBluetoothAvailability(availability)
+        if availability == .poweredOn {
+            bluetoothReady()
+        }
+    }
+
+    func centralManager(
+        _: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi _: NSNumber
+    ) {
+        found(peripheral, name: advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+    }
+
+    func centralManager(_: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === connected else { return }
+        handleConnected()
+        peripheral.discoverServices(Self.services)
+    }
+
+    func centralManager(_: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === connected else { return }
+        handleDisconnected(errorDescription: error?.localizedDescription, willRetry: savedDeviceID != nil)
+        connectSaved(retrying: true)
+    }
+
+    func centralManager(_: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === connected else { return }
+        handleDisconnected(errorDescription: error?.localizedDescription, willRetry: savedDeviceID != nil)
+        connectSaved(retrying: true)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral === connected else { return }
+        if let error {
+            handleHeartRateUpdates(.failed(error.localizedDescription))
+            return
+        }
+        profile = WhoopProfile.label(peripheral.services?.map(\.uuid.uuidString) ?? [])
+        guard let service = peripheral.services?.first(where: { $0.uuid == Self.heartRateService }) else {
+            handleHeartRateUpdates(.serviceMissing)
+            return
+        }
+        peripheral.discoverCharacteristics([Self.heartRateMeasurement], for: service)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral === connected else { return }
+        if let error {
+            handleHeartRateUpdates(.failed(error.localizedDescription))
+            return
+        }
+        let matching = service.characteristics?.filter { $0.uuid == Self.heartRateMeasurement } ?? []
+        guard !matching.isEmpty else {
+            handleHeartRateUpdates(.serviceMissing)
+            return
+        }
+        let unsubscribed = matching.filter { !$0.isNotifying }
+        guard !unsubscribed.isEmpty else {
+            diagnostics.record(
+                .duplicateSubscriptionPrevented,
+                detail: "2A37 already notifying; skipped duplicate subscribe",
+                at: Date()
+            )
+            if !heartRateUpdates.isEnabled {
+                heartRateUpdates = .enabled
+            }
+            return
+        }
+        heartRateUpdates = .enabling
+        unsubscribed.forEach { peripheral.setNotifyValue(true, for: $0) }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === connected, characteristic.uuid == Self.heartRateMeasurement else { return }
+        if let error {
+            handleHeartRateUpdates(.failed(error.localizedDescription))
+            return
+        }
+        handleHeartRateUpdates(characteristic.isNotifying ? .enabled : .disabled)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === connected, peripheral.state == .connected, peripheral.identifier == savedDeviceID,
+              !isDemo, bluetoothAvailability == .poweredOn, error == nil,
+              characteristic.service?.uuid == Self.heartRateService, characteristic.uuid == Self.heartRateMeasurement,
+              let reading = characteristic.value.flatMap(HeartRateReading.init)
+        else { return }
+        if !heartRateUpdates.isEnabled { heartRateUpdates = .enabled }
+        receive(reading)
+    }
+}

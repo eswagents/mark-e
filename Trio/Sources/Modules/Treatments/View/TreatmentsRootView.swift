@@ -22,6 +22,7 @@ extension Treatments {
         @State var state = StateModel()
 
         @State private var showPresetSheet = false
+        @State private var showFoodScanner = false
         @State private var autofocus: Bool = true
         @State private var calculatorDetent = PresentationDetent.large
         @State private var pushed: Bool = false
@@ -513,6 +514,12 @@ extension Treatments {
                             }.listRowBackground(Color.chart)
 
                             Section {
+                                Button {
+                                    showFoodScanner = true
+                                } label: {
+                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
+                                }
+
                                 carbsTextField()
                                     .id(FocusedField.carbs)
 
@@ -671,6 +678,17 @@ extension Treatments {
                 showPresetSheet = false
             }) {
                 MealPresetView(state: state)
+            }
+            .sheet(isPresented: $showFoodScanner) {
+                FoodScanView(state: state)
+            }
+            .onAppear {
+                // Home can ask for the scanner directly. The request is honoured only briefly, so
+                // one left behind by a cancelled tap cannot open the camera out of nowhere later.
+                let asked = UserDefaults.standard.double(forKey: FoodScanShortcut.key)
+                guard asked > 0 else { return }
+                UserDefaults.standard.removeObject(forKey: FoodScanShortcut.key)
+                if FoodScanShortcut.isFresh(requestedAt: asked, now: Date()) { showFoodScanner = true }
             }
             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
                 Button("OK", role: .cancel) {
