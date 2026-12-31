@@ -256,6 +256,9 @@ final class WhoopService: NSObject, ObservableObject {
         static let recoveryReadDay = "whoop.recoveryReadDay"
     }
 
+    /// How long to wait before looking in Health again on a morning that had nothing yet.
+    private static let recoveryRetryInterval: TimeInterval = 600
+
     private static let restoreIdentifier = "mark-e.whoop.central"
     private static let heartRateService = CBUUID(string: "180D")
     private static let services = [heartRateService, CBUUID(string: WhoopProfile.four), CBUUID(string: WhoopProfile.five)]
@@ -265,6 +268,10 @@ final class WhoopService: NSObject, ObservableObject {
     private let gym: WhoopGymTarget
     private let defaults: UserDefaults
     private let recoveryReader = WhoopRecoveryReader()
+    /// Guards against re-reading Health on every refresh. The WHOOP screen refreshes every
+    /// five seconds, and a morning with nothing synced yet has nothing to mark as done.
+    private var lastRecoveryAttempt: Date?
+    private var isReadingRecovery = false
     let log = WhoopLog()
     private var bpmsSinceLoop: [Int] = []
     private var answerSinceLoop: String?
@@ -346,11 +353,19 @@ final class WhoopService: NSObject, ObservableObject {
 
     /// Reads last night's recovery at most once a local day.
     ///
-    /// `force` is for the button; the daily path never re-reads a day it already has, so a
-    /// refresh every five minutes does not query Health every five minutes.
+    /// `force` is for the button. The daily path never re-reads a day it already has, and on a
+    /// morning with nothing synced yet it waits ten minutes between looks, so the WHOOP screen's
+    /// five-second refresh cannot turn into a HealthKit query every five seconds.
     @MainActor func readRecovery(at now: Date = Date(), force: Bool = false) async {
         let today = Self.day(now)
         guard force || defaults.string(forKey: Key.recoveryReadDay) != today else { return }
+        guard !isReadingRecovery else { return }
+        if !force, let last = lastRecoveryAttempt, now.timeIntervalSince(last) < Self.recoveryRetryInterval {
+            return
+        }
+        lastRecoveryAttempt = now
+        isReadingRecovery = true
+        defer { isReadingRecovery = false }
         guard let reading = await recoveryReader.readLastNight(now: now) else {
             // Mark the attempt only once the deadline has passed, so a 6am miss is retried
             // later in the morning rather than written off for the day.
