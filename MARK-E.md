@@ -110,9 +110,10 @@ the photo into editable carbs, fat and protein. It needs iOS 27 and a phone with
   the model counted, and adding is blocked until a typed detail has been used.
 - **Pump Simulator only.** It is refused with any other pump, or none, and checked again when adding.
 
-**Accuracy is not established yet.** Portion size and nutrition recall can both be well off. It has to pass
-10 meals with known macros before it reaches `dev`: carbs within 10 g or 20% on at least 8, never more than
-20 g too high, and fat and protein each within 10 g or 30% on at least 7. `scripts/meal_photo_eval.swift`
+**Accuracy is not established yet.** Portion size and nutrition recall can both be well off. It was
+merged to `dev` before its accuracy test, so treat every number as a guess until it passes 10 meals with
+known macros: carbs within 10 g or 20% on at least 8, never more than 20 g too high, and fat and protein
+each within 10 g or 30% on at least 7. `scripts/meal_photo_eval.swift`
 scores this on a Mac with the app's own prompt and rules.
 
 ## How to turn it off
