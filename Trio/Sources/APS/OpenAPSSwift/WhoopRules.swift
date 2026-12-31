@@ -1215,6 +1215,18 @@ struct WhoopOutage {
     }
 }
 
+/// When a connected but silent strap has its link dropped and rebuilt without being asked.
+enum WhoopLinkReset {
+    static let silence: TimeInterval = 300
+    static let interval: TimeInterval = 900
+
+    static func isDue(lastSample: Date?, connectedAt: Date?, lastReset: Date?, now: Date) -> Bool {
+        let quietSince = max(lastSample ?? .distantPast, connectedAt ?? .distantPast)
+        return now.timeIntervalSince(quietSince) >= silence
+            && now.timeIntervalSince(lastReset ?? .distantPast) >= interval
+    }
+}
+
 /// Keep the last contiguous run of beat intervals separate from ordinary BPM.
 struct WhoopBeatWindow {
     private var intervals = [Double]()

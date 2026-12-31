@@ -297,6 +297,7 @@ final class WhoopService: NSObject, ObservableObject {
     private var retryTimer: Timer?
     private var retryDelay: TimeInterval = 5
     private var awaitingFirstSampleSince: Date?
+    private var lastLinkReset: Date?
     private var central: CBCentralManager?
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var connected: CBPeripheral?
@@ -480,6 +481,16 @@ final class WhoopService: NSObject, ObservableObject {
             guard !self.isDemo, !self.isScanning, self.bluetoothAvailability == .poweredOn,
                   let device = self.connected, device.identifier == self.savedDeviceID,
                   device.state == .connected, !self.connectivity().isFresh else { return }
+            if WhoopLinkReset.isDue(
+                lastSample: self.lastValidReadingAt,
+                connectedAt: self.awaitingFirstSampleSince,
+                lastReset: self.lastLinkReset,
+                now: Date()
+            ) {
+                self.recordReconnect("No heart rate for 5 minutes. Reconnecting automatically.")
+                self.resetLink(device)
+                return
+            }
             let usedDelay = self.retryDelay
             self.retryDelay = min(120, self.retryDelay * 2)
             self.diagnostics.record(
@@ -1246,16 +1257,22 @@ final class WhoopService: NSObject, ObservableObject {
         }
         recordReconnect("Manual reconnect requested.")
         if let peripheral = connected, peripheral.state == .connected {
-            strapConnection = .reconnecting
-            heartRateUpdates = .notConnected
-            status = "Reconnecting to \(pairedName ?? "WHOOP")."
-            syncFreshness()
-            // A silent strap can still report 2A37 as notifying, so rediscovery changes nothing.
-            // Drop the link instead: didDisconnectPeripheral reconnects and subscribes again.
-            central?.cancelPeripheralConnection(peripheral)
+            resetLink(peripheral)
             return
         }
         connectSaved(retrying: true)
+    }
+
+    /// A silent strap can still report 2A37 as notifying, so rediscovery changes nothing.
+    /// Drop the link instead: didDisconnectPeripheral reconnects and subscribes again.
+    private func resetLink(_ peripheral: CBPeripheral) {
+        lastLinkReset = Date()
+        strapConnection = .reconnecting
+        heartRateUpdates = .notConnected
+        status = "Reconnecting to \(pairedName ?? "WHOOP")."
+        diagnostics.record(.discoveryRetry, detail: "Dropped silent link to reconnect", at: Date())
+        syncFreshness()
+        central?.cancelPeripheralConnection(peripheral)
     }
 
     func handleAppResume(at now: Date = Date()) {

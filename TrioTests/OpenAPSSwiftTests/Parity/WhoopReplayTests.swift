@@ -30,6 +30,21 @@ import Testing
         #expect(demo == nil)
     }
 
+    @Test func silentLinkResetsAfterFiveMinutesAndNoMoreThanEveryFifteen() {
+        let t = Date(timeIntervalSince1970: 10000)
+        func due(sample: Date?, connected: Date?, reset: Date?) -> Bool {
+            WhoopLinkReset.isDue(lastSample: sample, connectedAt: connected, lastReset: reset, now: t)
+        }
+        #expect(!due(sample: t.addingTimeInterval(-299), connected: nil, reset: nil))
+        #expect(due(sample: t.addingTimeInterval(-300), connected: nil, reset: nil))
+        // A fresh connection gets its own five minutes, however old the last sample is.
+        #expect(!due(sample: t.addingTimeInterval(-30000), connected: t.addingTimeInterval(-60), reset: nil))
+        #expect(due(sample: nil, connected: t.addingTimeInterval(-300), reset: nil))
+        // Off the wrist or on the charger, it must not cycle the link constantly.
+        #expect(!due(sample: t.addingTimeInterval(-30000), connected: nil, reset: t.addingTimeInterval(-899)))
+        #expect(due(sample: t.addingTimeInterval(-30000), connected: nil, reset: t.addingTimeInterval(-900)))
+    }
+
     @Test func beatWindowDropsMissingCorruptAndDiscontinuousIntervals() {
         let t = Date()
         let run = Array(repeating: [0.8, 0.85], count: 31).flatMap { $0 }
