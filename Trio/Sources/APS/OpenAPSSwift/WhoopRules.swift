@@ -275,6 +275,17 @@ enum WhoopTargetCut {
     /// Well inside anything clinically sensible; a bigger cut is refused rather than aimed for.
     static let maxTarget = 160.0
 
+    /// How far above normal a target must sit before it is trusted to reduce insulin.
+    ///
+    /// Replaying the real algorithm on the logarithmic dynamic ISF scenario, a target of 101,
+    /// one mg/dL above normal, came back asking for *more* insulin than no target at all
+    /// (0.40 to 0.41 units) with "High temp target raises sensitivity" on. Every target of 102
+    /// or more reduced it, across all 30 cuts the learner can reach and both settings of that
+    /// preference. One mg/dL is below the resolution at which Trio's rounded sensitivity ratio
+    /// moves monotonically, so the sign is not dependable there. Cuts that small are worth
+    /// nothing anyway, so they are refused rather than delivered backwards.
+    static let minimumMargin = 2.0
+
     /// Why the temp-target route cannot reduce insulin right now, in plain words, or nil.
     static func blockReason(highTemptargetRaisesSensitivity: Bool, halfBasalTarget: Double) -> String? {
         guard highTemptargetRaisesSensitivity else {
@@ -363,6 +374,13 @@ enum WhoopCutRoute: Equatable {
         guard let target = WhoopTargetCut.target(forCutPercent: cut, halfBasalTarget: halfBasal) else {
             let most = Int(WhoopTargetCut.largestCut(halfBasalTarget: halfBasal).rounded())
             return .blocked("A \(cut)% cut needs a target these settings cannot reach. The most they allow is \(most)%.")
+        }
+        // A target barely above normal does not reliably reduce insulin here; see `minimumMargin`.
+        guard target >= WhoopTargetCut.normalTarget + WhoopTargetCut.minimumMargin else {
+            return .blocked(
+                "A \(cut)% cut is too small to deliver as a target. It would need \(Int(target)) mg/dL, "
+                    + "which is close enough to normal that it can raise insulin instead of lowering it."
+            )
         }
         return .target(
             Decimal(target),

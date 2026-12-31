@@ -262,6 +262,125 @@ import Testing
         #expect(changed > 0)
     }
 
+    // MARK: - Direction under logarithmic dynamic ISF
+
+    /// Rebuilds a scenario with different temp targets and preferences, leaving the rest alone.
+    private func scenario(
+        _ base: ParityScenario,
+        tempTargets: [TempTarget],
+        preferences: Preferences
+    ) -> ParityScenario {
+        ParityScenario(
+            name: base.name, clock: base.clock, glucose: base.glucose, pumpHistory: base.pumpHistory,
+            carbs: base.carbs, tempTargets: tempTargets, preferences: preferences,
+            orefVariables: base.orefVariables, currentTemp: base.currentTemp,
+            pumpSettings: base.pumpSettings, bgTargets: base.bgTargets,
+            basalProfile: base.basalProfile, isf: base.isf, carbRatios: base.carbRatios
+        )
+    }
+
+    private func highTarget(_ mgdl: Decimal, minutes: Decimal, halfBasal: Decimal, at clock: Date) -> TempTarget {
+        TempTarget(
+            id: "whoop-gym", name: "WHOOP Gym", createdAt: clock.addingTimeInterval(-60),
+            targetTop: mgdl, targetBottom: mgdl, duration: minutes, enteredBy: "Trio",
+            reason: "Activity", isPreset: nil, enabled: true, halfBasalTarget: halfBasal
+        )
+    }
+
+    /// The hazard the 2026-12-30 audit named, now measured and guarded.
+    ///
+    /// Under logarithmic dynamic ISF a percentage below 100 divides sensitivity and asks for
+    /// *more* insulin, which is why `WhoopInsulinScale.allowed` refuses that route. The high
+    /// temp target WHOOP falls back to was never checked there, because `pairedReplay` reaches
+    /// this scenario and skips it. Running the real determination across every cut the learner
+    /// can reach found the inversion is real but narrow: only a target one mg/dL above normal
+    /// turned the sign, and only with "High temp target raises sensitivity" on.
+    ///
+    /// The quantity compared is `insulinReq`, the algorithm's own statement of how much insulin
+    /// it wants. Basal rate and SMB units are deliberately not compared on their own: oref pairs
+    /// an SMB with a zero temp to pay it back, so the baseline here reads `rate 0` with a 0.2 unit
+    /// SMB, and a target that suppresses the SMB raises the basal rate while asking for less
+    /// insulin overall. Comparing either field alone reports a reduction as an increase.
+    @Test("A WHOOP temp target never raises the insulin requirement under logarithmic dynamic ISF")
+    func gymTargetDirectionUnderLogarithmicDynamicISF() throws {
+        let base = ParityScenarios.build("dynamic-isf-logarithmic")
+        // The percentage route must stay refused here. That is the audited inversion.
+        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: base.preferences))
+
+        let halfBasal: Decimal = 160
+        var checked = 0
+
+        for raises in [true, false] {
+            var preferences = base.preferences
+            preferences.highTemptargetRaisesSensitivity = raises
+            preferences.halfBasalExerciseTarget = halfBasal
+
+            let without = try #require(try ParityScenarios.runPipeline(
+                scenario(base, tempTargets: [], preferences: preferences)
+            ).determination)
+            let baseline = try #require(without.insulinReq)
+
+            // 130 for 240 minutes is `WhoopGymTarget.target`/`minutes`, which lives in the app
+            // target and so cannot be referenced from the algorithm package.
+            var targets: [(String, Decimal)] = [("gym", 130)]
+            // Every cut the learner can reach, taking only the ones the route will really send.
+            for cut in 1 ... WhoopLearner.maxCut {
+                guard case let .target(mgdl, _) = WhoopCutRoute.route(
+                    cut: cut, mock: true, uploading: false, preferences: preferences
+                ) else { continue }
+                targets.append(("cut-\(cut)%", mgdl))
+            }
+
+            for (label, mgdl) in targets {
+                let with = try #require(try ParityScenarios.runPipeline(scenario(
+                    base,
+                    tempTargets: [highTarget(mgdl, minutes: 240, halfBasal: halfBasal, at: base.clock)],
+                    preferences: preferences
+                )).determination)
+                let asked = try #require(with.insulinReq)
+                #expect(
+                    asked <= baseline,
+                    "\(label) at \(mgdl) mg/dL raised the insulin requirement from \(baseline) to \(asked) with highTemptargetRaisesSensitivity=\(raises)"
+                )
+                checked += 1
+            }
+        }
+        // Guards against the loop silently checking nothing if routing changes. With
+        // "High temp target raises sensitivity" off the route refuses every computed cut, so
+        // that pass contributes only the fixed Gym target; the other pass contributes the rest.
+        #expect(checked >= 25)
+    }
+
+    /// The two cuts that inverted the sign are refused outright rather than delivered backwards.
+    @Test("Cuts too small to express as a target are blocked, not sent")
+    func tinyCutsAreBlockedOnTheTargetRoute() {
+        var preferences = Preferences()
+        preferences.useNewFormula = true // logarithmic: the percentage route is refused
+        preferences.sigmoid = false
+        preferences.highTemptargetRaisesSensitivity = true
+        preferences.halfBasalExerciseTarget = 160
+
+        // 1% and 2% both land on 101 mg/dL, the target measured raising insulin.
+        for cut in [1, 2] {
+            guard case let .blocked(why) = WhoopCutRoute.route(
+                cut: cut, mock: true, uploading: false, preferences: preferences
+            ) else {
+                Issue.record("a \(cut)% cut should be blocked on the target route")
+                continue
+            }
+            #expect(why.contains("too small"))
+        }
+        // 3% clears the margin and is delivered.
+        guard case let .target(mgdl, delivers) = WhoopCutRoute.route(
+            cut: 3, mock: true, uploading: false, preferences: preferences
+        ) else {
+            Issue.record("a 3% cut should be delivered as a target")
+            return
+        }
+        #expect(mgdl >= Decimal(WhoopTargetCut.normalTarget + WhoopTargetCut.minimumMargin))
+        #expect(delivers > 0)
+    }
+
     // MARK: - The post-workout fade
 
     /// Evan replaced a six-hour fade with a three-hour one on 2026-12-30, holding the full cut
