@@ -193,6 +193,9 @@ final class WhoopService: NSObject, ObservableObject {
     /// Retained across disconnect and Bluetooth loss for diagnosis. Never displayed as live heart rate.
     @Published private(set) var lastValidReadingAt: Date?
     @Published private(set) var lastReconnectResult: WhoopReconnectResult?
+    /// The strap's latest message when it could not be used. Nil when it is silent or readings are good.
+    @Published private(set) var ignoredMessage: WhoopIgnoredMessage?
+    @Published private(set) var isRetrying = false
     /// Advances on beats, staleness expiry, and app resume so Home and details share one freshness clock.
     @Published private(set) var freshnessTick = Date()
     @Published private(set) var hrv: Double?
@@ -256,6 +259,7 @@ final class WhoopService: NSObject, ObservableObject {
         static let before = "whoop.before"
         static let lastValidReadingAt = "whoop.lastValidReadingAt"
         static let lastReconnectResult = "whoop.lastReconnectResult"
+        static let silentSince = "whoop.silentSince"
         static let recovery = "whoop.recovery"
         static let recoveryReadDay = "whoop.recoveryReadDay"
     }
@@ -296,10 +300,14 @@ final class WhoopService: NSObject, ObservableObject {
     private var effort = WhoopEffort()
     private var beatWindow = WhoopBeatWindow()
     private var outage = WhoopOutage()
+    /// First connection with no reading ever received. Saved, so rejoins and relaunches do not repeat the alert.
+    var silentSince: Date? { defaults.object(forKey: Key.silentSince) as? Date }
     private static let outageID = "mark-e.whoop.outage"
     private var monitoringStarted = false
     private var retryTimer: Timer?
     private var retryDelay: TimeInterval = 5
+    private var manualRetryTimer: Timer?
+    static let manualRetryLimit: TimeInterval = 20
     private var awaitingFirstSampleSince: Date?
     private var lastLinkReset: Date?
     private var central: CBCentralManager?
@@ -435,9 +443,17 @@ final class WhoopService: NSObject, ObservableObject {
             sendsBeatTiming = false
             hrv = nil
         }
-        guard monitoringStarted else { return }
         let monitoring = savedDeviceID != nil && !isDemo
-        let action = outage.update(monitoring: monitoring, lastSample: lastValidReadingAt, fresh: !isStale, now: now)
+        if monitoring, strapConnection == .connected, lastValidReadingAt == nil, silentSince == nil {
+            defaults.set(now, forKey: Key.silentSince)
+        }
+        guard monitoringStarted else { return }
+        let action = outage.update(
+            monitoring: monitoring,
+            lastSample: lastValidReadingAt ?? silentSince,
+            fresh: !isStale,
+            now: now
+        )
         if let action {
             let center = UNUserNotificationCenter.current()
             defaults.set(outage.scheduledFor, forKey: Self.outageID)
@@ -517,6 +533,7 @@ final class WhoopService: NSObject, ObservableObject {
     }
 
     private func recordReconnect(_ message: String, at date: Date = Date()) {
+        guard !isRetrying else { return } // one steady message until the retry has a result
         let result = WhoopReconnectResult(date: date, message: message)
         lastReconnectResult = result
         guard !isDemo else { return }
@@ -1064,6 +1081,16 @@ final class WhoopService: NSObject, ObservableObject {
         receive(reading, at: date)
     }
 
+    func handleHeartRateMessage(_ data: Data, at date: Date = Date()) {
+        guard let reading = HeartRateReading(data) else {
+            let ignored = WhoopIgnoredMessage(data)
+            if ignored != ignoredMessage { ignoredMessage = ignored }
+            return
+        }
+        if ignoredMessage != nil { ignoredMessage = nil }
+        receive(reading, at: date)
+    }
+
     private func receive(_ reading: HeartRateReading, at date: Date = Date()) {
         let expiringID = session.localID
         let expiringStart = session.startedAt
@@ -1094,6 +1121,7 @@ final class WhoopService: NSObject, ObservableObject {
             status = "Receiving heart rate."
         }
         syncFreshness(at: date)
+        if isRetrying { finishRetry(at: date) }
         scheduleFreshnessTimer(from: date)
         beatWindow.append(reading.beatSeconds, at: date)
         sendsBeatTiming = beatWindow.hasTiming
@@ -1133,11 +1161,13 @@ final class WhoopService: NSObject, ObservableObject {
     private func clearReadings(disconnected: Bool = false, clearLastValidReading: Bool = false) {
         freshnessTimer?.invalidate()
         freshnessTimer = nil
+        ignoredMessage = nil
         heartRate = nil
         lastEffortBeat = nil
         if clearLastValidReading {
             lastValidReadingAt = nil
             defaults.removeObject(forKey: Key.lastValidReadingAt)
+            defaults.removeObject(forKey: Key.silentSince)
         }
         hrv = nil
         sendsBeatTiming = false
@@ -1250,7 +1280,7 @@ final class WhoopService: NSObject, ObservableObject {
     }
 
     func retryConnection() {
-        guard !isDemo, savedDeviceID != nil else { return }
+        guard !isDemo, !isRetrying, savedDeviceID != nil else { return }
         if central == nil {
             startCentral()
             return
@@ -1259,12 +1289,45 @@ final class WhoopService: NSObject, ObservableObject {
             syncFreshness()
             return
         }
-        recordReconnect("Manual reconnect requested.")
+        beginRetry()
         if let peripheral = connected, peripheral.state == .connected {
             resetLink(peripheral)
             return
         }
         connectSaved(retrying: true)
+    }
+
+    func beginRetry(at now: Date = Date()) {
+        recordReconnect("Retrying the connection.", at: now)
+        isRetrying = true
+        manualRetryTimer?.invalidate()
+        manualRetryTimer = Timer.scheduledTimer(withTimeInterval: Self.manualRetryLimit, repeats: false) { [weak self] _ in
+            self?.finishRetry()
+        }
+    }
+
+    func finishRetry(at now: Date = Date()) {
+        guard isRetrying else { return }
+        endRetry()
+        let result: String
+        if connectivity(at: now).isFresh {
+            result = "Heart rate is back."
+        } else if strapConnection != .connected {
+            result = "The strap has not reconnected yet. Still trying."
+        } else if heartRateUpdates != .enabled {
+            result = "Reconnected, but heart rate updates are not on. \(heartRateUpdates.label)."
+        } else if let ignoredMessage {
+            result = "Reconnected, but the strap's heart rate was not usable. \(ignoredMessage.reason.rawValue)."
+        } else {
+            result = "Reconnected, but the strap is sending no heart rate."
+        }
+        recordReconnect(result, at: now)
+    }
+
+    private func endRetry() {
+        manualRetryTimer?.invalidate()
+        manualRetryTimer = nil
+        isRetrying = false
     }
 
     /// A silent strap can still report 2A37 as notifying, so rediscovery changes nothing.
@@ -1303,6 +1366,7 @@ final class WhoopService: NSObject, ObservableObject {
         if previous != availability, !isDemo {
             diagnostics.record(.bluetoothState, detail: availability.label, at: now)
         }
+        if availability != .poweredOn { endRetry() }
         switch availability {
         case .poweredOn:
             if previous == .poweredOff, savedDeviceID != nil, !isDemo {
@@ -1357,7 +1421,8 @@ final class WhoopService: NSObject, ObservableObject {
         let name = pairedName ?? "WHOOP"
         strapConnection = savedDeviceID == nil ? .notPaired : (willRetry ? .reconnecting : .disconnected)
         let detail = errorDescription.map { " (\($0))" } ?? ""
-        if !isDemo {
+        // A drop the Retry button asked for is not a link gap.
+        if !isDemo, !isRetrying {
             diagnostics.record(.disconnected, detail: errorDescription ?? "Link lost", at: now)
         }
         if willRetry {
@@ -1394,6 +1459,7 @@ final class WhoopService: NSObject, ObservableObject {
     }
 
     private func forgetConnection() {
+        endRetry()
         guard let old = connected else { return }
         profile = "No service detected"
         connected = nil
@@ -1589,9 +1655,9 @@ extension WhoopService: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard peripheral === connected, peripheral.state == .connected, peripheral.identifier == savedDeviceID,
               !isDemo, bluetoothAvailability == .poweredOn, error == nil,
               characteristic.service?.uuid == Self.heartRateService, characteristic.uuid == Self.heartRateMeasurement,
-              let reading = characteristic.value.flatMap(HeartRateReading.init)
+              let data = characteristic.value
         else { return }
         if !heartRateUpdates.isEnabled { heartRateUpdates = .enabled }
-        receive(reading)
+        handleHeartRateMessage(data)
     }
 }

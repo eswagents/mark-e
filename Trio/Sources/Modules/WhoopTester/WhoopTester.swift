@@ -109,7 +109,13 @@ struct WhoopTesterView: View {
     }
 
     private func troubleshootingSection(_ current: WhoopConnectivitySnapshot) -> some View {
-        let copy = troubleshootingCopy(current.troubleshooting, hasLastReading: current.lastValidReadingAt != nil)
+        let copy = service.isRetrying
+            ? (
+                title: "Reconnecting to your WHOOP",
+                detail: "This takes up to \(Int(WhoopService.manualRetryLimit)) seconds. The result shows below.",
+                symbol: "arrow.triangle.2.circlepath.circle"
+            )
+            : troubleshootingCopy(current.troubleshooting)
         return Section(header: Text("Troubleshooting")) {
             VStack(alignment: .leading, spacing: 6) {
                 Label(copy.title, systemImage: copy.symbol)
@@ -141,15 +147,15 @@ struct WhoopTesterView: View {
                 }
             }
             if !service.isDemo, service.pairedName != nil, service.bluetoothAvailability == .poweredOn {
-                Button("Retry connection") { service.retryConnection() }
+                Button(service.isRetrying ? "Retrying…" : "Retry connection") { service.retryConnection() }
+                    .disabled(service.isRetrying)
             }
         }
         .listRowBackground(Color.chart)
     }
 
     private func troubleshootingCopy(
-        _ kind: WhoopConnectivitySnapshot.TroubleshootingKind,
-        hasLastReading: Bool
+        _ kind: WhoopConnectivitySnapshot.TroubleshootingKind
     ) -> (title: String, detail: String, symbol: String) {
         switch kind {
         case .bluetoothOff:
@@ -171,14 +177,23 @@ struct WhoopTesterView: View {
                 "arrow.triangle.2.circlepath.circle"
             )
         case .delayedReadings:
-            let detail = hasLastReading
-                ?
-                "Bluetooth is still connected, but no fresh heart rate has arrived in over 2 minutes. Check strap fit and Heart Rate Broadcast in the WHOOP app. This clears automatically when readings resume."
-                :
-                "Bluetooth is connected, waiting for the first valid heart rate reading. Check strap fit and Heart Rate Broadcast in the WHOOP app. This clears automatically once readings arrive."
+            let detail: String
+            switch service.ignoredMessage?.reason {
+            case .offSkin:
+                detail = "The strap says it is not touching your skin. Tighten it or move it slightly higher on your wrist."
+            case .zero:
+                detail =
+                    "The strap is sending 0 bpm. In the WHOOP app, turn Heart Rate Broadcast off and on. If it stays at 0, restart the strap from its device settings."
+            case .unreadable:
+                detail =
+                    "The strap is sending heart rate in a form mark-e cannot read. Send a screenshot of the Ignored message row below."
+            case nil:
+                detail =
+                    "The strap is connected but sending no heart rate. In the WHOOP app, turn Heart Rate Broadcast off and on. If that does not help, restart the strap from its device settings."
+            }
             return (
                 "Strap connected — heart rate delayed",
-                detail,
+                detail + " This clears by itself when readings arrive.",
                 "clock.badge.exclamationmark"
             )
         case .heartRateUpdatesUnavailable:
@@ -213,6 +228,9 @@ struct WhoopTesterView: View {
                 } else {
                     Text("None yet").foregroundStyle(.secondary)
                 }
+            }
+            if let ignored = service.ignoredMessage {
+                LabeledContent("Ignored message", value: "\(ignored.reason.rawValue) · \(ignored.bytes)")
             }
             LabeledContent("Latest reconnect") {
                 if let reconnect = service.lastReconnectResult {
