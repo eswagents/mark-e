@@ -94,6 +94,27 @@ that Apple Health carries no HRV and no WHOOP Recovery score. Workouts are not r
 either: WHOOP logs one up to 20 minutes late, so it would arrive after the cut it was meant to
 trigger was needed. Workouts come over Bluetooth instead, live.
 
+## Meal photo estimates
+
+For food with no barcode, **Estimate Meal from Photo** on the meal screen turns a photo into editable
+carbs, fat and protein. It needs iOS 27 and a phone with Apple Intelligence.
+
+- **Free and private.** Apple's on-device model does the work. The photo is not saved or sent anywhere,
+  and the model is given no glucose, insulin or WHOOP data.
+- **Two steps.** The model names each food and judges its weight from the photo, then recalls nutrition
+  per 100 g for each name. The app does the multiplying.
+- **Always reviewed.** Nothing is added until "Add to Meal" is tapped, and it never starts a bolus.
+- **Unknown stays blank.** A macro unknown for one food is blank for the whole meal, never a low total.
+  More macros than food is refused.
+- **Details can be misread.** "Only one slice" usually works; "half a slice" may not. The screen shows what
+  the model counted, and adding is blocked until a typed detail has been used.
+- **Pump Simulator only.** It is refused with any other pump, or none, and checked again when adding.
+
+**Accuracy is not established yet.** Portion size and nutrition recall can both be well off. It has to pass
+10 meals with known macros before it reaches `dev`: carbs within 10 g or 20% on at least 8, never more than
+20 g too high, and fat and protein each within 10 g or 30% on at least 7. `scripts/meal_photo_eval.swift`
+scores this on a Mac with the app's own prompt and rules.
+
 ## How to turn it off
 
 **Settings → WHOOP → "Let WHOOP change insulin".** Turning it off returns insulin to normal

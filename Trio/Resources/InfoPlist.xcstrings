@@ -1136,7 +1136,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "new",
-            "value" : "Camera is used to scan food barcodes and the code on your Dexcom sensor packaging."
+            "value" : "Camera is used to scan food barcodes, photograph meals and scan the code on your Dexcom sensor packaging."
           }
         },
         "es" : {

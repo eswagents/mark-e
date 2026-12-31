@@ -248,6 +248,47 @@ import Testing
     }
 }
 
+@Suite("Meal photo estimate rules") struct MarkEMealPhotoTests {
+    private func food(_ grams: Decimal, _ carbs: Decimal?, _ fat: Decimal?, _ protein: Decimal?) -> MarkEPhotoFood {
+        MarkEPhotoFood(
+            name: "food",
+            grams: grams,
+            nutrients: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein)
+        )
+    }
+
+    @Test("All three macros add up across the foods on the plate") func totals() {
+        let total = MarkEMealPhoto.total([food(200, 60, 20, 24), food(100, 5, 0, 1)])
+        #expect(total == MarkENutrients(carbsGrams: 65, fatGrams: 20, proteinGrams: 25))
+    }
+
+    @Test("One food with an unknown macro leaves that total blank, never too low") func unknownStaysBlank() {
+        let total = MarkEMealPhoto.total([food(200, 60, 20, 24), food(100, 5, nil, 1)])
+        #expect(total == MarkENutrients(carbsGrams: 65, fatGrams: nil, proteinGrams: 25))
+    }
+
+    @Test("A real zero stays zero") func realZero() {
+        #expect(MarkEMealPhoto.total([food(100, 0, 0, 0)]) == MarkENutrients(carbsGrams: 0, fatGrams: 0, proteinGrams: 0))
+    }
+
+    @Test("Impossible or empty answers are refused") func refused() {
+        #expect(MarkEMealPhoto.total([]) == nil)
+        #expect(MarkEMealPhoto.total([food(200, -1, 20, 24)]) == nil)
+        #expect(MarkEMealPhoto.total([food(0, 0, 0, 0)]) == nil)
+        // More macros than food, even when another food on the plate is fine.
+        #expect(MarkEMealPhoto.total([food(200, 60, 20, 24), food(50, 40, 20, 5)]) == nil)
+        // Every macro unknown is no estimate at all.
+        #expect(MarkEMealPhoto.total([food(200, nil, nil, nil)]) == nil)
+    }
+
+    @Test("Typed grams keep blank and zero apart") func typedGrams() {
+        #expect(MarkENutrients.parseGrams("") == nil)
+        #expect(MarkENutrients.parseGrams("0") == 0)
+        #expect(MarkENutrients.parseGrams("12,5") == Decimal(string: "12.5"))
+        #expect(MarkENutrients.parseGrams("-3") == nil)
+    }
+}
+
 @Suite("Opening the scanner from Home") struct FoodScanShortcutTests {
     @Test("A request is honoured straight away and then forgotten") func freshRequest() {
         let now = Date()

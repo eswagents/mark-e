@@ -62,6 +62,15 @@ struct MarkENutrients: Codable, Equatable {
         )
     }
 
+    /// Reads typed grams. Blank or invalid text is `nil`, which is not the same as 0 g.
+    static func parseGrams(_ raw: String) -> Decimal? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard !cleaned.isEmpty, let val = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")), val >= 0 else {
+            return nil
+        }
+        return val
+    }
+
     func displayRounded(_ value: Decimal?) -> String {
         guard let value else { return "" }
         var source = value
@@ -287,6 +296,42 @@ enum MarkEPhotoClarifier {
     private static func spread(_ values: [Decimal]) -> Decimal {
         guard let low = values.min(), let high = values.max() else { return 0 }
         return high - low
+    }
+}
+
+// MARK: - P2 Meal Photo Estimate Rules
+
+/// One food the model saw in a meal photo.
+struct MarkEPhotoFood: Equatable {
+    let name: String
+    /// Weight of the food itself, not of any nutrient.
+    let grams: Decimal
+    let nutrients: MarkENutrients
+}
+
+enum MarkEMealPhoto {
+    /// Adds up the foods in a photo, or `nil` when the answer cannot be right.
+    ///
+    /// A macro unknown for any one food is unknown for the meal, because a partial sum would read as a low total.
+    static func total(_ foods: [MarkEPhotoFood]) -> MarkENutrients? {
+        guard !foods.isEmpty, foods.allSatisfy(isPossible) else { return nil }
+        let total = MarkENutrients(
+            carbsGrams: sum(foods.map(\.nutrients.carbsGrams)),
+            fatGrams: sum(foods.map(\.nutrients.fatGrams)),
+            proteinGrams: sum(foods.map(\.nutrients.proteinGrams))
+        )
+        return total == MarkENutrients() ? nil : total
+    }
+
+    private static func isPossible(_ food: MarkEPhotoFood) -> Bool {
+        let macros = [food.nutrients.carbsGrams, food.nutrients.fatGrams, food.nutrients.proteinGrams].compactMap { $0 }
+        // 105% leaves room for rounding, as the barcode lookup does
+        return food.grams > 0 && macros.allSatisfy { $0 >= 0 } && macros.reduce(0, +) <= food.grams * 105 / 100
+    }
+
+    private static func sum(_ values: [Decimal?]) -> Decimal? {
+        let known = values.compactMap { $0 }
+        return known.count == values.count ? known.reduce(0, +) : nil
     }
 }
 
