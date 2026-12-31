@@ -102,6 +102,7 @@ jobs:
       name: Nuke certificates
       needs: [validate, create_certs]
       runs-on: xcode-27
+      timeout-minutes: 45
       if: ${{ (needs.create_certs.outputs.new_certificate_needed == 'true' && vars.ENABLE_NUKE_CERTS == 'true') || vars.FORCE_NUKE_CERTS == 'true' }}
       steps:
         - name: Output from step id 'check_certs'
@@ -136,7 +137,6 @@ jobs:
     if: always() && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-26.04
     timeout-minutes: 10
-    timeout-minutes: 45
     steps:
       - name: Checkout the explanation action
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
