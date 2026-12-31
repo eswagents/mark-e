@@ -67,6 +67,33 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
   the insulin requirement. Cuts under 3% are refused, because a target 1 mg/dL above normal was
   measured raising insulin.
 
+## Overnight recovery, which changes nothing
+
+The app reads four things out of Apple Health each morning, which is where the WHOOP app writes
+them: resting heart rate, breathing rate, blood oxygen, and time asleep. They are shown on the
+WHOOP screen under **Details → Last night**.
+
+**None of it touches insulin.** `WhoopRecovery.approvedForDosing` is `false`, and `percent` has no
+curve to apply, so every input returns 100 (no change). Two reasons it stays that way:
+
+- The direction, size and cap of any recovery factor are dosing numbers, and those are Evan's
+  call, not the code's.
+- mark-e's own W4 report measured recovery making glucose prediction *worse* over 140 days:
+  26.2 against 24.5 mean absolute error. There is no evidence yet that a factor in either
+  direction would help.
+
+The fail-safes around it are live and tested even though the factor is not. A reading counts only
+if it was taken today and describes a night that ended today; an implausible value (resting heart
+rate of 0, blood oxygen given as 96 instead of 0.96, 30 hours of sleep) is dropped rather than
+clamped; and if nothing fresh has arrived by noon local time the screen says so instead of
+showing yesterday's night as if it were last night.
+
+This deliberately does **not** use the WHOOP API. That would need an OAuth client secret and a
+rotating refresh token, so a server, and its terms forbid use in a medical device. The cost is
+that Apple Health carries no HRV and no WHOOP Recovery score. Workouts are not read from Health
+either: WHOOP logs one up to 20 minutes late, so it would arrive after the cut it was meant to
+trigger was needed. Workouts come over Bluetooth instead, live.
+
 ## How to turn it off
 
 **Settings → WHOOP → "Let WHOOP change insulin".** Turning it off returns insulin to normal
@@ -86,3 +113,20 @@ swift test --package-path AlgorithmPackage
 `AlgorithmPackage` symlinks `Trio/Sources` and `TrioTests/OpenAPSSwiftTests`, so this compiles
 and tests the same WHOOP code the app ships, with no simulator. CI runs it on every push to
 `dev` as the "mark-e tests" workflow.
+
+The app target needs the workspace, not the bare project: `Trio.xcodeproj` on its own is missing
+the `ASN1` and `BigInt` package pins, so it fails to resolve.
+
+```
+xcodebuild build-for-testing -workspace Trio.xcworkspace -scheme Trio \
+  -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO
+```
+
+## Building for the phone
+
+Evan runs **"4. Build Trio"** himself from the Actions tab. Nothing here triggers it: that
+workflow has no push trigger, and `SCHEDULED_SYNC` is `false`, so a build never syncs upstream or
+moves the branch before building what you pushed.
+
+A build that waits about 15 minutes on the `xcode-27` queue and then cancels with no runner is
+GitHub's hosted-Mac capacity, not this code. Retry it.

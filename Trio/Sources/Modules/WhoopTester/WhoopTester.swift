@@ -31,6 +31,7 @@ struct WhoopTesterView: View {
                 )
             }
             if showDetails {
+                recoverySection
                 learningSection
                 recentSessionsSection
                 scoresSection
@@ -48,6 +49,44 @@ struct WhoopTesterView: View {
         .onAppear { service.refresh() }
         .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in service.refresh() }
         .onDisappear { service.stopScan() }
+    }
+
+    /// Last night, read from Apple Health. Shown, not acted on: see `WhoopRecovery.approvedForDosing`.
+    private var recoverySection: some View {
+        Section(
+            header: Text("Last night"),
+            footer: Text(
+                "Read from Apple Health once a morning. This changes nothing about insulin. "
+                    + "A 140-day check of your own data made glucose predictions worse when recovery "
+                    + "was added, so no adjustment is built until you decide one is worth it."
+            )
+        ) {
+            if let note = service.recoveryNote {
+                Text(note)
+                    .font(.callout)
+                    .foregroundStyle(Color.secondary)
+                Button("Read from Apple Health") {
+                    Task { await service.requestRecoveryAccess() }
+                }
+            } else if let recovery = service.recovery {
+                recoveryRow("Resting heart rate", recovery.restingHeartRate.map { "\(Int($0.rounded())) bpm" })
+                recoveryRow("Breaths per minute", recovery.respiratoryRate.map { String(format: "%.1f", $0) })
+                recoveryRow("Blood oxygen", recovery.oxygenSaturation.map { "\(Int(($0 * 100).rounded()))%" })
+                recoveryRow("Asleep", recovery.sleepHours.map { String(format: "%.1f h", $0) })
+                LabeledContent("Effect on insulin", value: "None")
+            }
+        }
+    }
+
+    /// A value, or plain words when WHOOP did not write that one. Never a zero standing in for nothing.
+    @ViewBuilder private func recoveryRow(_ label: String, _ value: String?) -> some View {
+        if let value {
+            LabeledContent(label, value: value)
+        } else {
+            LabeledContent(label) {
+                Text("Not recorded").foregroundStyle(Color.secondary)
+            }
+        }
     }
 
     private var questionSection: some View {

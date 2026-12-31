@@ -211,6 +211,7 @@ final class WhoopService: NSObject, ObservableObject {
     @Published private(set) var isStale = true
     /// The insulin percentage in use right now, and the workout it follows.
     @Published private(set) var scale: WhoopInsulinScale?
+    @Published private(set) var recovery: WhoopRecovery?
     @Published private(set) var learner = WhoopLearner()
     @Published private(set) var sessionLedger = WhoopSessionLedger()
     @Published private(set) var diagnostics = WhoopDiagnosticsLog()
@@ -251,6 +252,8 @@ final class WhoopService: NSObject, ObservableObject {
         static let before = "whoop.before"
         static let lastValidReadingAt = "whoop.lastValidReadingAt"
         static let lastReconnectResult = "whoop.lastReconnectResult"
+        static let recovery = "whoop.recovery"
+        static let recoveryReadDay = "whoop.recoveryReadDay"
     }
 
     private static let restoreIdentifier = "mark-e.whoop.central"
@@ -261,6 +264,7 @@ final class WhoopService: NSObject, ObservableObject {
     private let resolver: Resolver
     private let gym: WhoopGymTarget
     private let defaults: UserDefaults
+    private let recoveryReader = WhoopRecoveryReader()
     let log = WhoopLog()
     private var bpmsSinceLoop: [Int] = []
     private var answerSinceLoop: String?
@@ -311,6 +315,8 @@ final class WhoopService: NSObject, ObservableObject {
             .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
         scale = defaults.data(forKey: WhoopInsulinScale.key)
             .flatMap { try? JSONDecoder().decode(WhoopInsulinScale.self, from: $0) }
+        recovery = defaults.data(forKey: Key.recovery)
+            .flatMap { try? JSONDecoder().decode(WhoopRecovery.self, from: $0) }
         loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
         lastValidReadingAt = defaults.object(forKey: Key.lastValidReadingAt) as? Date
         lastReconnectResult = defaults.data(forKey: Key.lastReconnectResult)
@@ -323,6 +329,39 @@ final class WhoopService: NSObject, ObservableObject {
             status = "Waiting for \(name)."
         }
         syncFreshness()
+    }
+
+    // MARK: - Overnight recovery
+
+    /// Why last night's recovery is not being used, or nil when it is fresh and usable.
+    var recoveryNote: String? {
+        WhoopRecovery.staleReason(for: recovery, now: Date())
+    }
+
+    /// Asks Apple Health for read access to the recovery signals, then reads straight away.
+    @MainActor func requestRecoveryAccess() async {
+        try? await recoveryReader.requestPermission()
+        await readRecovery(at: Date(), force: true)
+    }
+
+    /// Reads last night's recovery at most once a local day.
+    ///
+    /// `force` is for the button; the daily path never re-reads a day it already has, so a
+    /// refresh every five minutes does not query Health every five minutes.
+    @MainActor func readRecovery(at now: Date = Date(), force: Bool = false) async {
+        let today = Self.day(now)
+        guard force || defaults.string(forKey: Key.recoveryReadDay) != today else { return }
+        guard let reading = await recoveryReader.readLastNight(now: now) else {
+            // Mark the attempt only once the deadline has passed, so a 6am miss is retried
+            // later in the morning rather than written off for the day.
+            if Calendar.current.component(.hour, from: now) >= WhoopRecovery.deadlineHour {
+                defaults.set(today, forKey: Key.recoveryReadDay)
+            }
+            return
+        }
+        recovery = reading
+        defaults.set(today, forKey: Key.recoveryReadDay)
+        if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Key.recovery) }
     }
 
     deinit {
@@ -741,6 +780,7 @@ final class WhoopService: NSObject, ObservableObject {
         }
         confirmSafety()
         Task { @MainActor in
+            await readRecovery(at: now)
             do {
                 try await learnIfDue()
                 try await gym.keepOffNightscout()
