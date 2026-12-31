@@ -96,8 +96,8 @@ trigger was needed. Workouts come over Bluetooth instead, live.
 
 ## Meal photo estimates
 
-For food with no barcode, **Estimate Meal from Photo** on the meal screen turns a photo into editable
-carbs, fat and protein. It needs iOS 27 and a phone with Apple Intelligence.
+For food with no barcode, **Estimate Meal from Photo** on the meal screen opens the camera and turns
+the photo into editable carbs, fat and protein. It needs iOS 27 and a phone with Apple Intelligence.
 
 - **Free and private.** Apple's on-device model does the work. The photo is not saved or sent anywhere,
   and the model is given no glucose, insulin or WHOOP data.

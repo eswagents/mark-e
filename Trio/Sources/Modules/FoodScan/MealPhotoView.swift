@@ -1,5 +1,5 @@
+import AVFoundation
 import MockKit
-import PhotosUI
 import SwiftUI
 
 extension Treatments.StateModel {
@@ -9,7 +9,7 @@ extension Treatments.StateModel {
     }
 }
 
-/// Estimates carbs, fat and protein from a photo of food that has no barcode, for review before adding.
+/// Opens the camera, then estimates carbs, fat and protein for food that has no barcode, for review before adding.
 @available(iOS 27.0, *) struct MealPhotoView: View {
     let state: Treatments.StateModel
 
@@ -17,8 +17,8 @@ extension Treatments.StateModel {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppState.self) private var appState
 
-    @State private var selection: PhotosPickerItem?
     @State private var showCamera = false
+    @State private var cameraAllowed: Bool?
     @State private var photo: CGImage?
     @State private var detail = ""
     /// The detail behind the numbers on screen, so one typed but not used yet can't be missed.
@@ -63,14 +63,15 @@ extension Treatments.StateModel {
                 }
             }
             .task(id: draft?.requestID) { await estimate() }
-            .onChange(of: selection) { _, item in
-                guard let item else { return }
-                Task {
-                    use(try? await item.loadTransferable(type: Data.self))
-                    selection = nil
-                }
+            .task {
+                guard isAllowed, cameraAllowed == nil else { return }
+                cameraAllowed = await AVCaptureDevice.requestAccess(for: .video)
+                showCamera = cameraAllowed == true
             }
-            .fullScreenCover(isPresented: $showCamera) {
+            .fullScreenCover(isPresented: $showCamera, onDismiss: {
+                // backing out of the camera goes back to the meal
+                if photo == nil, message == nil { dismiss() }
+            }) {
                 MealCamera { use($0) }.ignoresSafeArea()
             }
         }
@@ -86,11 +87,17 @@ extension Treatments.StateModel {
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: 140)
             }
-            if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
-            }
-            PhotosPicker(selection: $selection, matching: .images) {
-                Label("Choose Photo", systemImage: "photo")
+            if cameraAllowed == false {
+                Text("Camera access is off. Turn it on in Settings to photograph a meal.")
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            } else {
+                Button { showCamera = true } label: {
+                    Label(photo == nil ? "Take Photo" : "Retake Photo", systemImage: "camera")
+                }
             }
             if isEstimating {
                 HStack {
@@ -107,7 +114,7 @@ extension Treatments.StateModel {
 
     private func use(_ data: Data?) {
         guard let image = data.flatMap(MealPhotoEstimator.image(from:)) else {
-            message = String(localized: "Couldn't open that photo. Try another one.")
+            message = String(localized: "Couldn't use that photo. Take another one.")
             return
         }
         photo = image
@@ -259,7 +266,8 @@ private struct MealCamera: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
-        picker.sourceType = .camera
+        // the simulator has no camera, so it falls back to the library for testing
+        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
         picker.delegate = context.coordinator
         return picker
     }
