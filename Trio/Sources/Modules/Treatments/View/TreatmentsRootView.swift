@@ -23,6 +23,7 @@ extension Treatments {
 
         @State private var showPresetSheet = false
         @State private var showFoodScanner = false
+        @State private var showMealPhoto = false
         @State private var autofocus: Bool = true
         @State private var calculatorDetent = PresentationDetent.large
         @State private var pushed: Bool = false
@@ -520,6 +521,14 @@ extension Treatments {
                                     Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
                                 }
 
+                                if #available(iOS 27.0, *), MealPhotoEstimator.isSupported {
+                                    Button {
+                                        showMealPhoto = true
+                                    } label: {
+                                        Label("Estimate Meal from Photo", systemImage: "camera")
+                                    }
+                                }
+
                                 carbsTextField()
                                     .id(FocusedField.carbs)
 
@@ -681,6 +690,9 @@ extension Treatments {
             }
             .sheet(isPresented: $showFoodScanner) {
                 FoodScanView(state: state)
+            }
+            .sheet(isPresented: $showMealPhoto) {
+                if #available(iOS 27.0, *) { MealPhotoView(state: state) }
             }
             .onAppear {
                 // Home can ask for the scanner directly. The request is honoured only briefly, so

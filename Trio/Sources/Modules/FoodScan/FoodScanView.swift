@@ -292,12 +292,7 @@ struct FoodScanView: View {
     }
 
     private func add(_ food: ScannedFood, _ macros: ScannedFood.Macros) {
-        state.carbs += macros.carbs
-        // Saved fat and protein turn into extra carbs even while their fields are hidden, so never fill hidden fields.
-        if state.useFPUconversion {
-            state.fat += macros.fat ?? 0
-            state.protein += macros.protein ?? 0
-        }
+        state.addToMeal(macros)
         if saveAsPreset {
             savePreset(named: "\(food.name), \(amount.formatted()) \(food.unit)", macros)
         }
@@ -318,6 +313,18 @@ struct FoodScanView: View {
             try moc.save()
         } catch {
             warning(.treatments, "Saving scanned food as meal preset failed", error: error)
+        }
+    }
+}
+
+extension Treatments.StateModel {
+    /// Adds scanned or estimated macros to the meal being entered.
+    func addToMeal(_ macros: ScannedFood.Macros) {
+        carbs += macros.carbs
+        // Saved fat and protein turn into extra carbs even while their fields are hidden, so never fill hidden fields.
+        if useFPUconversion {
+            fat += macros.fat ?? 0
+            protein += macros.protein ?? 0
         }
     }
 }
@@ -405,15 +412,7 @@ private struct LocalLabelEditorSheet: View {
         _protein = State(initialValue: existing?.perServing.proteinGrams.map { $0.formatted() } ?? "")
     }
 
-    private func parseDecimal(_ raw: String) -> Decimal? {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
-        guard !cleaned.isEmpty, let val = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")), val >= 0 else {
-            return nil
-        }
-        return val
-    }
-
-    private var parsedCarbs: Decimal? { parseDecimal(carbs) }
+    private var parsedCarbs: Decimal? { MarkENutrients.parseGrams(carbs) }
 
     var body: some View {
         NavigationStack {
@@ -448,11 +447,11 @@ private struct LocalLabelEditorSheet: View {
                                 .trimmingCharacters(in: .whitespacesAndNewlines),
                             servingSizeText: servingSize.trimmingCharacters(in: .whitespacesAndNewlines)
                                 .isEmpty ? nil : servingSize.trimmingCharacters(in: .whitespacesAndNewlines),
-                            servingsPerContainer: parseDecimal(servingsPerContainer),
+                            servingsPerContainer: MarkENutrients.parseGrams(servingsPerContainer),
                             perServing: MarkENutrients(
                                 carbsGrams: carbVal,
-                                fatGrams: parseDecimal(fat),
-                                proteinGrams: parseDecimal(protein)
+                                fatGrams: MarkENutrients.parseGrams(fat),
+                                proteinGrams: MarkENutrients.parseGrams(protein)
                             ),
                             updatedAt: Date()
                         ))
