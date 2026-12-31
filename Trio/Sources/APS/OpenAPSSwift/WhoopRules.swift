@@ -205,7 +205,7 @@ enum WhoopCutPolicy {
 
     /// Plain words for the WHOOP screen: what was done, and how sure it is.
     static func reason(label: WhoopActivityLabel, isRepeatInCluster: Bool, cut: Int) -> String {
-        let fade = "Fading back to normal over \(Int(WhoopInsulinScale.hours)) hours."
+        let fade = "Fading back to normal over \(Int(WhoopInsulinScale.fadeHours)) hours."
         guard cut > 0 else {
             switch label {
             case .dismissed:
@@ -538,8 +538,31 @@ struct WhoopInsulinScale: Codable, Equatable {
     static let confirmedKey = "whoop.scaleConfirmedAt"
     /// The confirmation must be newer than this. Trio loops every 5 minutes.
     static let confirmedWithin: TimeInterval = 660
-    /// Observation window for the simulated post-workout profile.
-    static let hours: Double = 6
+
+    /// How long the cut lasts before insulin is back to normal.
+    ///
+    /// Evan set this on 2026-12-30, replacing a six-hour fade. That six hours came from
+    /// endurance-exercise research into overnight lows after afternoon aerobic work. He lifts:
+    /// 60 to 75 minutes of resistance training, where glycogen depletion is smaller, so a cut
+    /// still running five hours later was correcting for something that had passed, and
+    /// stacking with autosens while it did.
+    static let fadeHours: Double = 3
+
+    /// The full cut is held for this long, then fades to nothing by `fadeHours`.
+    ///
+    /// Holding it flat first puts the deepest reduction in the window where insulin
+    /// sensitivity after resistance training is highest, rather than spending it in the first
+    /// minutes and arriving under-strength later. Evan chose the 90-minute hold on 2026-12-30.
+    static let holdHours: Double = 1.5
+
+    /// How long after a workout the learner keeps reading glucose to size the next cut.
+    ///
+    /// Deliberately longer than `fadeHours`. The measured result behind the cut size, lows
+    /// after a workout falling from 40% to 23% on 119 held-out workouts, was scored on a
+    /// six-hour look-back, and a low at hour four is exactly what the cut exists to prevent.
+    /// Shortening this to match the fade would stop counting those lows and quietly shrink
+    /// the cut. Evan kept it at six hours on 2026-12-30.
+    static let observationHours: Double = 6
 
     /// Percent of normal insulin, 70 to 100.
     var percent: Int
@@ -547,13 +570,22 @@ struct WhoopInsulinScale: Codable, Equatable {
     var workoutEnd: Date
     var reason: String
 
-    var end: Date { workoutEnd.addingTimeInterval(Self.hours * 3600) }
+    /// When the learner stops reading glucose for this workout. Not when the cut ends.
+    var end: Date { workoutEnd.addingTimeInterval(Self.observationHours * 3600) }
 
-    /// Full cut at first, fading back to 100 by the end, so insulin is never switched back on in one step.
+    /// When insulin is back to normal.
+    var fadeEnd: Date { workoutEnd.addingTimeInterval(Self.fadeHours * 3600) }
+
+    /// The full cut for the first `holdHours`, then straight down to none by `fadeHours`,
+    /// so insulin is never switched back on in one step.
     func percent(at now: Date) -> Int {
-        guard now >= workoutEnd, now < end else { return 100 }
-        let left = 1 - now.timeIntervalSince(workoutEnd) / (Self.hours * 3600)
-        return 100 - Int((Double(100 - min(Self.highest, max(Self.lowest, percent))) * left).rounded())
+        guard now >= workoutEnd, now < fadeEnd else { return 100 }
+        let points = Double(100 - min(Self.highest, max(Self.lowest, percent)))
+        let elapsed = now.timeIntervalSince(workoutEnd) / 3600
+        let remaining = elapsed <= Self.holdHours
+            ? 1
+            : (Self.fadeHours - elapsed) / (Self.fadeHours - Self.holdHours)
+        return 100 - Int((points * max(0, min(1, remaining))).rounded())
     }
 
     /// What the algorithm should use now.

@@ -89,16 +89,6 @@ import Testing
         #expect(WhoopService.isStale(lastBeat: start, now: start.addingTimeInterval(121)))
     }
 
-    @Test("The percentage fades back to normal and stays inside its limits") func testScale() {
-        let end = start
-        let scale = WhoopInsulinScale(percent: 80, workoutEnd: end, reason: "test")
-        #expect(scale.percent(at: end.addingTimeInterval(-60)) == 100)
-        #expect(scale.percent(at: end) == 80)
-        #expect(scale.percent(at: end.addingTimeInterval(3 * 3600)) == 90)
-        #expect(scale.percent(at: end.addingTimeInterval(6 * 3600)) == 100)
-        #expect(scale.percent(at: end.addingTimeInterval(9 * 3600)) == 100)
-    }
-
     @Test("The algorithm gets 100 unless a cut was confirmed safe just now") func testScaleDefaults() throws {
         let name = "whoop.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))

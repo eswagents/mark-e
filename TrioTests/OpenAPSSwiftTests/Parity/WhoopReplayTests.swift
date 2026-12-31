@@ -262,6 +262,63 @@ import Testing
         #expect(changed > 0)
     }
 
+    // MARK: - The post-workout fade
+
+    /// Evan replaced a six-hour fade with a three-hour one on 2026-12-30, holding the full cut
+    /// for the first 90 minutes. These live in the algorithm package, not the app test target,
+    /// so `swift test` and CI run them without a simulator.
+    @Test("The cut holds for 90 minutes, then fades to nothing by three hours")
+    func fadeHoldsThenFalls() {
+        let end = Date(timeIntervalSince1970: 1_767_000_000)
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: end, reason: "test")
+        #expect(scale.percent(at: end.addingTimeInterval(-60)) == 100)
+        // The full 20-point cut, held right across the hold window.
+        #expect(scale.percent(at: end) == 80)
+        #expect(scale.percent(at: end.addingTimeInterval(3600)) == 80)
+        #expect(scale.percent(at: end.addingTimeInterval(90 * 60)) == 80)
+        // Then straight down: half the cut at the midpoint of the fade.
+        #expect(scale.percent(at: end.addingTimeInterval(135 * 60)) == 90)
+        // Normal again at three hours, and staying there.
+        #expect(scale.percent(at: end.addingTimeInterval(3 * 3600)) == 100)
+        #expect(scale.percent(at: end.addingTimeInterval(6 * 3600)) == 100)
+    }
+
+    /// The direction test the cut most needs: whatever is stored, it may only ever ask for
+    /// less insulin than normal, never more, and it may only ever weaken as time passes.
+    @Test("The cut only reduces insulin, stays inside its cap, and never steps back on")
+    func fadeNeverRaisesInsulin() {
+        let end = Date(timeIntervalSince1970: 1_767_000_000)
+        for stored in [50, 70, 80, 90, 95, 100, 130] {
+            let scale = WhoopInsulinScale(percent: stored, workoutEnd: end, reason: "test")
+            var previous = 0
+            for minute in 0 ... 240 {
+                let value = scale.percent(at: end.addingTimeInterval(Double(minute) * 60))
+                #expect(value <= 100) // never more insulin than normal
+                #expect(value >= WhoopInsulinScale.lowest) // never deeper than the 30-point cap
+                #expect(value >= previous) // only ever weakens
+                previous = value
+            }
+            #expect(scale.percent(at: end.addingTimeInterval(181 * 60)) == 100)
+        }
+    }
+
+    /// The fade and the learner's look-back are deliberately different lengths. If a later
+    /// change collapses them back into one constant, this fails.
+    @Test("The learner still reads six hours of glucose, though the cut ends at three")
+    func observationWindowOutlastsFade() {
+        let end = Date(timeIntervalSince1970: 1_767_000_000)
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: end, reason: "test")
+        #expect(WhoopInsulinScale.holdHours == 1.5)
+        #expect(WhoopInsulinScale.fadeHours == 3)
+        #expect(WhoopInsulinScale.observationHours == 6)
+        #expect(scale.fadeEnd == end.addingTimeInterval(3 * 3600))
+        // `end` is what `learnIfDue` reads glucose up to, and when it runs.
+        #expect(scale.end == end.addingTimeInterval(6 * 3600))
+        #expect(scale.end > scale.fadeEnd)
+        // Insulin is back to normal long before the learner looks.
+        #expect(scale.percent(at: scale.end) == 100)
+    }
+
     @Test func gate() {
         #expect(!WhoopInsulinScale.allowed(mock: false, uploading: false, preferences: Preferences()))
         #expect(!WhoopInsulinScale.allowed(mock: true, uploading: true, preferences: Preferences()))

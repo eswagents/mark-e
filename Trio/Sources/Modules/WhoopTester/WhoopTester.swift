@@ -311,7 +311,7 @@ struct WhoopTesterView: View {
                 }
             }
             if service.learner.lessons.isEmpty {
-                Text("Nothing learned yet. The first lesson comes \(Int(WhoopInsulinScale.hours)) hours after a workout.")
+                Text("Nothing learned yet. The first lesson comes \(Int(WhoopInsulinScale.observationHours)) hours after a workout.")
                     .foregroundStyle(.secondary)
             }
         }

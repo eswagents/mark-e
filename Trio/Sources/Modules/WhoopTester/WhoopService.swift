@@ -591,6 +591,14 @@ final class WhoopService: NSObject, ObservableObject {
     /// and there is none here, so a cut delivered this way teaches the learner nothing yet. Phase 3
     /// collects its evidence on Sigmoid, where the percentage is used, so this does not hold that
     /// up, but it does mean the Logarithmic route cannot improve itself until learning is extended.
+    ///
+    /// shortcut: a temp target is one flat value, so this delivers the full cut for all of
+    /// `fadeHours` and then stops, rather than the hold-then-fade shape the percentage route
+    /// follows. It ends at the same moment and never cuts deeper than the learned amount, but it
+    /// holds the cut longer than the approved curve does and returns to normal in one step.
+    /// Upgrade when the Logarithmic route carries real evidence, by splitting it into a full-cut
+    /// target for `holdHours` and a smaller one for the remainder; two targets on a dosing path
+    /// need their own cancel-and-replace guards, which is why it is not done on a guess.
     private func startCutTarget(target: Decimal, delivers: Double, reason: String) {
         let mgdl = Double(truncating: target as NSNumber)
         let detail = "\(reason) Target \(target.formatted()) mg/dL, about \(Int(delivers.rounded()))% less insulin."
@@ -606,7 +614,7 @@ final class WhoopService: NSObject, ObservableObject {
                     return
                 }
                 try await self.gym.start(
-                    minutes: Decimal(WhoopInsulinScale.hours * 60),
+                    minutes: Decimal(WhoopInsulinScale.fadeHours * 60),
                     target: target
                 ) { self.insulinLock == nil }
                 self.recordDelivery(WhoopDeliveryReceipt(
