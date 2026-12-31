@@ -1244,17 +1244,17 @@ final class WhoopService: NSObject, ObservableObject {
             syncFreshness()
             return
         }
+        recordReconnect("Manual reconnect requested.")
         if let peripheral = connected, peripheral.state == .connected {
-            strapConnection = .connected
-            if !heartRateUpdates.isEnabled {
-                heartRateUpdates = .enabling
-                recordReconnect("Connected, re-checking heart rate service.")
-                peripheral.discoverServices(Self.services)
-            }
+            strapConnection = .reconnecting
+            heartRateUpdates = .notConnected
+            status = "Reconnecting to \(pairedName ?? "WHOOP")."
             syncFreshness()
+            // A silent strap can still report 2A37 as notifying, so rediscovery changes nothing.
+            // Drop the link instead: didDisconnectPeripheral reconnects and subscribes again.
+            central?.cancelPeripheralConnection(peripheral)
             return
         }
-        recordReconnect("Manual reconnect requested.")
         connectSaved(retrying: true)
     }
 
