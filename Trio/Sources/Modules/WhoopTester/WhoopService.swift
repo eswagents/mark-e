@@ -221,7 +221,11 @@ final class WhoopService: NSObject, ObservableObject {
     /// Single latest-reading timestamp shared across Home and WHOOP details.
     var lastBeat: Date? { lastValidReadingAt }
     var pairedName: String? { defaults.string(forKey: Key.deviceName) }
-    var insulinLock: String? { gym.lock() }
+    /// Why WHOOP may not change insulin right now, Evan's master switch included.
+    var insulinLock: String? {
+        guard adjustmentsEnabled else { return "WHOOP is off, so insulin is unchanged." }
+        return gym.lock()
+    }
 
     /// Why the algorithm would ignore a cut right now, or nil when it would use one.
     /// Trio divides sensitivity by any percentage override, and the logarithmic dynamic
@@ -304,10 +308,10 @@ final class WhoopService: NSObject, ObservableObject {
     private var demoTimer: Timer?
     private var subscriptions = Set<AnyCancellable>()
 
-    init(resolver: Resolver, defaults: UserDefaults = .standard) {
+    init(resolver: Resolver, defaults: UserDefaults = .standard, gym: WhoopGymTarget? = nil) {
         self.resolver = resolver
         self.defaults = defaults
-        gym = WhoopGymTarget(resolver: resolver)
+        self.gym = gym ?? WhoopGymTarget(resolver: resolver)
         maxHeartRate = defaults.integer(forKey: Key.maxHeartRate)
         super.init()
         defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey)
@@ -836,7 +840,7 @@ final class WhoopService: NSObject, ObservableObject {
                 }
                 // Ask the whole lock, not just the pump: turning Nightscout upload on while the
                 // target runs used to leave it running, where another Trio could import it.
-                if let reason = gym.lock() {
+                if let reason = insulinLock {
                     try await gym.cancel()
                     self.running = nil
                     note = reason + " WHOOP Gym was cancelled."

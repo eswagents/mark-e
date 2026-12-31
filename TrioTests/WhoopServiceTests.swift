@@ -1,6 +1,8 @@
 import CoreData
 import Foundation
 import LoopKit
+import MockKit
+import MockKitUI
 import Swinject
 import Testing
 
@@ -501,6 +503,131 @@ import Testing
         )
         if case .uncertainDelivery = wrappedUncertain { #expect(!wrappedUncertain.isSuccess) }
         else { Issue.record("Expected wrapped uncertainDelivery") }
+    }
+}
+
+/// Runs the real service against a fake pump with uploads off, so the switch is the only thing that can lock insulin.
+@Suite("WHOOP master switch", .serialized) @MainActor final class WhoopMasterSwitchTests {
+    let coreDataStack: CoreDataStack
+    let resolver: Resolver
+    let gym: WhoopGymTarget
+    let defaults: UserDefaults
+    private let suite = "whoop.switch.\(UUID().uuidString)"
+    private let pumpStateURL: URL
+
+    init() async throws {
+        coreDataStack = try await CoreDataStack.createForTests()
+        let context = coreDataStack.newTaskContext()
+        let container = Container(defaultObjectScope: .container)
+        let assemblies: [Assembly] = [
+            StorageAssembly(),
+            ServiceAssembly(),
+            APSAssembly(),
+            NetworkAssembly(),
+            UIAssembly(),
+            SecurityAssembly(),
+            TestAssembly(testContext: context)
+        ]
+        _ = Assembler(assemblies, container: container)
+        let files = InMemoryFileStorage()
+        container.register(FileStorage.self) { _ in files }
+        container.register(TrioAlertManager.self) { _ in SpyAlertManager() }
+        // Own state file, so no other test container or the app itself loads this pump.
+        let pumpStateKey = "PumpManagerState-\(UUID().uuidString)"
+        pumpStateURL = PersistedProperty<LoopKit.PumpManager.RawValue>(key: pumpStateKey).storageURL
+        container.register(DeviceDataManager.self) { r in BaseDeviceDataManager(resolver: r, pumpStateKey: pumpStateKey) }
+        resolver = container.synchronize()
+        gym = WhoopGymTarget(resolver: resolver, contextProvider: { context })
+        defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(UUID().uuidString, forKey: "whoop.deviceID")
+
+        let state = MockPumpManagerState(deliverableIncrements: .omnipod, insulinType: .lyumjev)
+        var devices = try #require(resolver.resolve(DeviceDataManager.self))
+        devices.pumpManager = try #require(MockPumpManager(rawState: ["state": state.rawValue]))
+    }
+
+    deinit {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: pumpStateURL)
+    }
+
+    /// Unlocked to begin with, or the tests below would pass because of the pump rather than the switch.
+    private func makeUnlockedService() throws -> WhoopService {
+        let service = WhoopService(resolver: resolver, defaults: defaults, gym: gym)
+        try #require(service.insulinLock == nil)
+        return service
+    }
+
+    /// Writes the setting directly, because the property's own setter also cleans up and would hide a missing lock.
+    private func switchOff() { defaults.set(false, forKey: WhoopInsulinScale.enabledKey) }
+
+    private func waitUntil(_ condition: () async throws -> Bool) async throws {
+        for _ in 0 ..< 200 {
+            if try await condition() { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        Issue.record("Timed out")
+    }
+
+    @Test("With the switch off, startGym sets no temp target") func testStartGymBlocked() async throws {
+        let service = try makeUnlockedService()
+        service.applyBluetoothAvailability(.poweredOn)
+        service.handleConnected()
+        service.handleHeartRateUpdates(.enabled)
+        service.handleReading(HeartRateReading(bpm: 135))
+        try #require(service.connectivity(at: Date()).isFresh)
+        switchOff()
+
+        service.answer(.cardio)
+        try await waitUntil { !service.isBusy }
+
+        #expect(try await gym.running() == nil)
+        #expect(service.deliveryAudit.entries.last?.stage == .blocked)
+        #expect(service.note == "WHOOP is off, so insulin is unchanged.")
+    }
+
+    @Test("With the switch off, startEarlyGym sets no temp target") func testStartEarlyGymBlocked() async throws {
+        let service = try makeUnlockedService()
+        switchOff()
+
+        service.startEarlyGym()
+        try await waitUntil { !service.isBusy }
+
+        #expect(try await gym.running() == nil)
+        #expect(service.deliveryAudit.entries.last?.stage == .blocked)
+        #expect(service.note == "WHOOP is off, so insulin is unchanged.")
+    }
+
+    @Test(
+        "A WHOOP Gym target still running when the switch is off is cancelled on the next refresh"
+    ) func testRefreshCancelsRunningGym() async throws {
+        let service = try makeUnlockedService()
+        try await gym.start(authorized: { true })
+        try #require(try await gym.running()?.isWhoopGym == true)
+        switchOff()
+
+        service.refresh()
+        try await waitUntil { try await gym.running() == nil }
+        try await waitUntil { service.deliveryAudit.entries.last?.action == "gym_cancel" }
+
+        #expect(service.running == nil)
+        #expect(service.note == "WHOOP is off, so insulin is unchanged. WHOOP Gym was cancelled.")
+    }
+
+    @Test("With the switch off, confirmSafety discards a stored scale") func testStoredScaleDiscarded() throws {
+        let scale = WhoopInsulinScale(percent: 20, workoutEnd: Date(), reason: "Test")
+        defaults.set(try JSONEncoder().encode(scale), forKey: WhoopInsulinScale.key)
+        let service = try makeUnlockedService()
+        service.refresh()
+        try #require(service.scale == scale)
+        try #require(defaults.object(forKey: WhoopInsulinScale.confirmedKey) != nil)
+        switchOff()
+
+        service.refresh()
+
+        #expect(service.scale == nil)
+        #expect(defaults.data(forKey: WhoopInsulinScale.key) == nil)
+        #expect(defaults.object(forKey: WhoopInsulinScale.confirmedKey) == nil)
     }
 }
 
