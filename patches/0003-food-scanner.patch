@@ -1,5 +1,5 @@
 diff --git a/Trio/Resources/Info.plist b/Trio/Resources/Info.plist
-index 8019da5..ea63e73 100644
+index 8019da5f7..ea63e733a 100644
 --- a/Trio/Resources/Info.plist
 +++ b/Trio/Resources/Info.plist
 @@ -82,7 +82,7 @@
@@ -12,7 +12,7 @@ index 8019da5..ea63e73 100644
  	<string>Contact is used to create a Apple Watch complication</string>
  	<key>NSFaceIDUsageDescription</key>
 diff --git a/Trio/Resources/InfoPlist.xcstrings b/Trio/Resources/InfoPlist.xcstrings
-index 256ea13..8f58b51 100644
+index 256ea131f..8f58b51cc 100644
 --- a/Trio/Resources/InfoPlist.xcstrings
 +++ b/Trio/Resources/InfoPlist.xcstrings
 @@ -1136,7 +1136,7 @@
@@ -24,47 +24,12 @@ index 256ea13..8f58b51 100644
            }
          },
          "es" : {
-diff --git a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-index f3561c1..30ba32f 100644
---- a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-+++ b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
-@@ -22,6 +22,7 @@ extension Treatments {
-         @State var state = StateModel()
- 
-         @State private var showPresetSheet = false
-+        @State private var showFoodScanner = false
-         @State private var autofocus: Bool = true
-         @State private var calculatorDetent = PresentationDetent.large
-         @State private var pushed: Bool = false
-@@ -513,6 +514,12 @@ extension Treatments {
-                             }.listRowBackground(Color.chart)
- 
-                             Section {
-+                                Button {
-+                                    showFoodScanner = true
-+                                } label: {
-+                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
-+                                }
-+
-                                 carbsTextField()
-                                     .id(FocusedField.carbs)
- 
-@@ -672,6 +679,9 @@ extension Treatments {
-             }) {
-                 MealPresetView(state: state)
-             }
-+            .sheet(isPresented: $showFoodScanner) {
-+                FoodScanView(state: state)
-+            }
-             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
-                 Button("OK", role: .cancel) {
-                     state.hideModal()
 diff --git a/Trio/Sources/Modules/FoodScan/FoodLookup.swift b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
 new file mode 100644
-index 0000000..e178fc6
+index 000000000..e72684712
 --- /dev/null
 +++ b/Trio/Sources/Modules/FoodScan/FoodLookup.swift
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,277 @@
 +import Foundation
 +
 +/// A packaged food from a verified local label or Open Food Facts.
@@ -231,7 +196,8 @@ index 0000000..e178fc6
 +    }
 +
 +    private static func fetch(_ code: String) async throws -> ScannedFood {
-+        let fields = "product_name,brands,serving_quantity,serving_quantity_unit,product_quantity,product_quantity_unit,nutriments"
++        let fields =
++            "product_name,brands,serving_quantity,serving_quantity_unit,product_quantity,product_quantity_unit,nutriments"
 +        guard let url = URL(string: "https://world.openfoodfacts.org/api/v2/product/\(code).json?fields=\(fields)") else {
 +            throw Failure.badBarcode
 +        }
@@ -343,10 +309,10 @@ index 0000000..e178fc6
 +}
 diff --git a/Trio/Sources/Modules/FoodScan/FoodScanView.swift b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
 new file mode 100644
-index 0000000..5cacbb7
+index 000000000..4179f8b5b
 --- /dev/null
 +++ b/Trio/Sources/Modules/FoodScan/FoodScanView.swift
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,466 @@
 +import AVFoundation
 +import CoreData
 +import SwiftUI
@@ -433,7 +399,10 @@ index 0000000..5cacbb7
 +            .task { cameraAllowed = await AVCaptureDevice.requestAccess(for: .video) }
 +            .task(id: barcode) { await lookUp() }
 +            .sheet(isPresented: $showLabelEditor) {
-+                if let activeBarcode = barcode, let canonical = FoodLookup.codes(for: activeBarcode).first.flatMap(MarkEBarcode.normalize) ?? MarkEBarcode.normalize(activeBarcode) {
++                if let activeBarcode = barcode,
++                   let canonical = FoodLookup.codes(for: activeBarcode).first.flatMap(MarkEBarcode.normalize) ?? MarkEBarcode
++                   .normalize(activeBarcode)
++                {
 +                    LocalLabelEditorSheet(
 +                        canonicalBarcode: canonical,
 +                        existing: try? labelStore.lookup(barcode: canonical),
@@ -770,7 +739,12 @@ index 0000000..5cacbb7
 +                    TextField("Servings per container (optional)", text: $servingsPerContainer)
 +                        .keyboardType(.decimalPad)
 +                }
-+                Section(header: Text("Per serving (grams)"), footer: Text("Leave fat or protein blank if missing on the label. Canceling keeps any saved product unchanged.")) {
++                Section(
++                    header: Text("Per serving (grams)"),
++                    footer: Text(
++                        "Leave fat or protein blank if missing on the label. Canceling keeps any saved product unchanged."
++                    )
++                ) {
 +                    TextField("Total Carbohydrate (g)", text: $carbs).keyboardType(.decimalPad)
 +                    TextField("Total Fat (g, optional)", text: $fat).keyboardType(.decimalPad)
 +                    TextField("Protein (g, optional)", text: $protein).keyboardType(.decimalPad)
@@ -785,8 +759,10 @@ index 0000000..5cacbb7
 +                        guard let carbVal = parsedCarbs else { return }
 +                        onSave(MarkEVerifiedLabel(
 +                            canonicalBarcode: canonicalBarcode,
-+                            productName: productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : productName.trimmingCharacters(in: .whitespacesAndNewlines),
-+                            servingSizeText: servingSize.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : servingSize.trimmingCharacters(in: .whitespacesAndNewlines),
++                            productName: productName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : productName
++                                .trimmingCharacters(in: .whitespacesAndNewlines),
++                            servingSizeText: servingSize.trimmingCharacters(in: .whitespacesAndNewlines)
++                                .isEmpty ? nil : servingSize.trimmingCharacters(in: .whitespacesAndNewlines),
 +                            servingsPerContainer: parseDecimal(servingsPerContainer),
 +                            perServing: MarkENutrients(
 +                                carbsGrams: carbVal,
@@ -803,9 +779,52 @@ index 0000000..5cacbb7
 +        }
 +    }
 +}
+diff --git a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+index f3561c101..6479b7d59 100644
+--- a/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
++++ b/Trio/Sources/Modules/Treatments/View/TreatmentsRootView.swift
+@@ -22,6 +22,7 @@ extension Treatments {
+         @State var state = StateModel()
+ 
+         @State private var showPresetSheet = false
++        @State private var showFoodScanner = false
+         @State private var autofocus: Bool = true
+         @State private var calculatorDetent = PresentationDetent.large
+         @State private var pushed: Bool = false
+@@ -513,6 +514,12 @@ extension Treatments {
+                             }.listRowBackground(Color.chart)
+ 
+                             Section {
++                                Button {
++                                    showFoodScanner = true
++                                } label: {
++                                    Label("Scan Food Barcode", systemImage: "barcode.viewfinder")
++                                }
++
+                                 carbsTextField()
+                                     .id(FocusedField.carbs)
+ 
+@@ -672,6 +679,17 @@ extension Treatments {
+             }) {
+                 MealPresetView(state: state)
+             }
++            .sheet(isPresented: $showFoodScanner) {
++                FoodScanView(state: state)
++            }
++            .onAppear {
++                // Home can ask for the scanner directly. The request is honoured only briefly, so
++                // one left behind by a cancelled tap cannot open the camera out of nowhere later.
++                let asked = UserDefaults.standard.double(forKey: FoodScanShortcut.key)
++                guard asked > 0 else { return }
++                UserDefaults.standard.removeObject(forKey: FoodScanShortcut.key)
++                if FoodScanShortcut.isFresh(requestedAt: asked, now: Date()) { showFoodScanner = true }
++            }
+             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
+                 Button("OK", role: .cancel) {
+                     state.hideModal()
 diff --git a/TrioTests/FoodScanTests.swift b/TrioTests/FoodScanTests.swift
 new file mode 100644
-index 0000000..178709e
+index 000000000..178709eca
 --- /dev/null
 +++ b/TrioTests/FoodScanTests.swift
 @@ -0,0 +1,112 @@

@@ -2385,10 +2385,43 @@ index 735a9cc37..aa2d39c13 100644
      }
  }
 diff --git a/Trio/Sources/Modules/Home/View/HomeRootView.swift b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-index 82b430602..231662d9c 100644
+index 82b430602..5e470b6cd 100644
 --- a/Trio/Sources/Modules/Home/View/HomeRootView.swift
 +++ b/Trio/Sources/Modules/Home/View/HomeRootView.swift
-@@ -242,8 +242,11 @@ extension Home {
+@@ -24,6 +24,32 @@ extension Home {
+         @State var isConfirmStopTempTargetShown = false
+         @State var isMenuPresented = false
+         @State var showTreatments = false
++
++        /// Scanning a label is how Evan logs most meals, and it was four taps deep. This is
++        /// navigation only: it opens the same scanner on the Treatments screen, which owns carb
++        /// entry, rather than giving Home a carb path of its own.
++        private var foodScanButton: some View {
++            Button {
++                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: FoodScanShortcut.key)
++                state.showModal(for: .treatmentView)
++            } label: {
++                HStack(spacing: 4) {
++                    Image(systemName: "barcode.viewfinder")
++                        .font(.caption2.weight(.bold))
++                    Text("Scan food")
++                }
++                .font(.caption.weight(.semibold))
++                .fontDesign(.rounded)
++                .lineLimit(1)
++                .padding(.horizontal, 8)
++                .padding(.vertical, 4)
++                .glassMaterialFill(Capsule())
++            }
++            .buttonStyle(.plain)
++            .accessibilityLabel("Scan food")
++            .accessibilityHint("Opens the barcode and label scanner")
++        }
++
+         @State var selectedTab: Int = 0
+         static let treatmentTabTag = 4
+         @State var showQuickPickTreatmentsPicker = false
+@@ -242,8 +268,12 @@ extension Home {
                          BluetoothRequiredView()
                      } else {
                          HStack(alignment: .center, spacing: 0) {
@@ -2397,6 +2430,7 @@ index 82b430602..231662d9c 100644
 +                            VStack(alignment: .leading, spacing: 4) {
 +                                pumpView
 +                                WhoopHomeButton(service: resolver.resolve(WhoopService.self)!, now: state.timerDate)
++                                foodScanButton
 +                            }
 +                            .frame(maxWidth: .infinity, alignment: .leading)
  
