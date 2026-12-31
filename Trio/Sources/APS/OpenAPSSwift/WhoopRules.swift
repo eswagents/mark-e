@@ -1297,10 +1297,23 @@ struct WhoopHistoryStore: Sendable {
         FileManager.default.fileExists(atPath: fileURL.path)
     }
 
+    /// The name the system gives the backup-exclusion flag on disk, for both Apple platforms.
+    static let backupExclusionAttribute = "com.apple.metadata:com_apple_backup_excludeItem"
+
+    /// Whether this file is kept out of device backups.
+    ///
+    /// `URLResourceValues` is the documented route, but its cache is not reliably cleared by
+    /// `removeCachedResourceValue`, so it intermittently reports a stale `false` for a file that
+    /// is in fact excluded. That matters twice over: `load` and `importCSV` branch on this to
+    /// decide whether to re-apply the flag, and a false negative here is what made the privacy
+    /// test fail about one run in three while the flag was provably set on disk. So a `true`
+    /// from the resource value is trusted, and anything else falls back to the attribute itself,
+    /// which is the ground truth the system actually reads.
     func isExcludedFromBackup() throws -> Bool {
         var fresh = fileURL
         fresh.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
-        return try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        if try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true { return true }
+        return getxattr(fileURL.path, Self.backupExclusionAttribute, nil, 0, 0, 0) > 0
     }
 
     private func applyBackupExclusion(to url: URL) throws {

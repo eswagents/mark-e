@@ -71,13 +71,10 @@ import Testing
         #expect(restored.latest?.hrv == 65)
     }
 
+    /// The store now checks the on-disk attribute itself when the cached resource value says no,
+    /// so the test asks it directly instead of keeping its own copy of that fallback.
     private func isExcludedFromBackup(_ store: WhoopHistoryStore) throws -> Bool {
-        #if os(iOS)
-            return try store.isExcludedFromBackup()
-        #else
-            if try store.isExcludedFromBackup() { return true }
-            return getxattr(store.fileURL.path, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, 0) > 0
-        #endif
+        try store.isExcludedFromBackup()
     }
 
     @Test func historyStorePersistenceBackupExclusionAndRemoval() throws {
@@ -129,10 +126,13 @@ import Testing
         #expect(try isExcludedFromBackup(relaunched))
 
         // Legacy file without backup exclusion gets excluded automatically on next load.
-        var mutableURL = storeURL
-        var clearFlag = URLResourceValues()
-        clearFlag.isExcludedFromBackup = false
-        try mutableURL.setResourceValues(clearFlag)
+        //
+        // The flag is cleared by removing the attribute itself, not through `URLResourceValues`.
+        // Clearing it that way left this test holding a `URL` with `false` cached, and Foundation
+        // flushes a dirty resource-value cache lazily: that stale `false` was then written back
+        // over the exclusion the store had just re-applied, failing the checks below about one
+        // run in three. Nothing in the app clears the flag, so the race was the test's own.
+        #expect(removexattr(storeURL.path, WhoopHistoryStore.backupExclusionAttribute, 0) == 0)
         #expect(try !isExcludedFromBackup(relaunched))
         #expect(try relaunched.load() == afterWorkouts)
         #expect(try isExcludedFromBackup(relaunched))
