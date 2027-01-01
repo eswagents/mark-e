@@ -153,4 +153,158 @@ import Testing
         let back = try JSONDecoder().decode(WhoopRecovery.self, from: data)
         #expect(back == original)
     }
+
+    // MARK: Main sleep
+
+    private func span(_ startDay: Int, _ startHour: Int, _ endDay: Int, _ endHour: Int) -> DateInterval {
+        DateInterval(start: date(startDay, startHour), end: date(endDay, endHour))
+    }
+
+    @Test("Two nights in the window are not added together") func twoNightsAreNotSummed() {
+        let spans = [span(28, 23, 29, 7), span(29, 23, 30, 6)]
+        let sleep = WhoopRecovery.mainSleep(from: spans, now: date(30, 8), calendar: calendar)
+        #expect(sleep?.hours == 7)
+        #expect(sleep?.start == date(29, 23))
+        #expect(sleep?.end == date(30, 6))
+    }
+
+    @Test("Before tonight's sleep has synced, yesterday's night is not returned") func olderNightIsNotReturned() {
+        #expect(WhoopRecovery.mainSleep(from: [span(28, 23, 29, 7)], now: date(30, 6), calendar: calendar) == nil)
+        #expect(WhoopRecovery.mainSleep(from: [], now: date(30, 6), calendar: calendar) == nil)
+    }
+
+    @Test("A later nap does not replace the night") func napDoesNotReplaceNight() {
+        let sleep = WhoopRecovery.mainSleep(
+            from: [span(29, 23, 30, 6), span(30, 14, 30, 15)],
+            now: date(30, 16),
+            calendar: calendar
+        )
+        #expect(sleep?.hours == 7)
+        #expect(sleep?.end == date(30, 6))
+    }
+
+    @Test("Time awake in the night is left out without splitting the night") func wakingDoesNotSplitNight() {
+        let sleep = WhoopRecovery.mainSleep(from: [span(30, 3, 30, 7), span(29, 22, 30, 1)], now: date(30, 8), calendar: calendar)
+        #expect(sleep?.hours == 7)
+        #expect(sleep?.start == date(29, 22))
+    }
+
+    @Test("Overlapping records of the same sleep are counted once") func overlapIsCountedOnce() {
+        let sleep = WhoopRecovery.mainSleep(
+            from: [span(29, 23, 30, 6), span(30, 0, 30, 5), span(30, 5, 30, 7)],
+            now: date(30, 8),
+            calendar: calendar
+        )
+        #expect(sleep?.hours == 8)
+    }
+
+    // MARK: The Mac mini
+
+    /// Exactly what West's `/api/health/recovery` sends. The night ended Dec 30, 06:00 Berlin time.
+    private func macNight(
+        end: String = "2026-12-30T05:00:00.120Z",
+        state: String = "SCORED",
+        score: String = "41"
+    ) throws -> WhoopMacAnswer {
+        let json = """
+        {"night":"\(end)","scoreState":"\(state)",
+         "values":{"recoveryScore":\(score),"hrvMs":62.5,"restingHeartRate":55,"respiratoryRate":15.2,
+                   "oxygenPercent":96,"skinTempC":33.4,"sleepHours":7.1},
+         "normal":{"recoveryScore":60,"hrvMs":80,"restingHeartRate":50,"respiratoryRate":15,
+                   "oxygenPercent":95,"skinTempC":33,"sleepHours":null}}
+        """
+        return try .night(WhoopAPIV2.decoder().decode(WhoopMacRecovery.self, from: Data(json.utf8)))
+    }
+
+    @Test("A scored night from the Mac is used, in the app's own units") func scoredNightIsUsed() throws {
+        let now = date(30, 8)
+        let answer = try macNight()
+        let reading = try #require(answer.reading(now: now, calendar: calendar))
+        #expect(reading.source == .whoop)
+        #expect(reading.recoveryScore == 41)
+        #expect(reading.hrvMS == 62.5)
+        #expect(reading.oxygenSaturation == 0.96)
+        #expect(reading.skinTempCelsius == 33.4)
+        #expect(reading.usual?.recoveryScore == 60)
+        #expect(reading.usual?.oxygenSaturation == 0.95)
+        #expect(reading.usual?.sleepHours == nil)
+        #expect(reading.isFresh(now: now, calendar: calendar))
+        #expect(answer.isFinal(now: now, calendar: calendar))
+        #expect(answer.note(now: now, calendar: calendar) == nil)
+    }
+
+    @Test("Recovery from the Mac changes no insulin either") func macRecoveryChangesNoInsulin() throws {
+        let now = date(30, 8)
+        for score in ["1", "41", "99"] {
+            let reading = try macNight(score: score).reading(now: now, calendar: calendar)
+            #expect(WhoopRecovery.percent(for: reading, now: now, calendar: calendar) == 100)
+        }
+    }
+
+    @Test("A score still pending is not used, and the app keeps asking") func pendingIsNotUsed() throws {
+        let now = date(30, 8)
+        let answer = try macNight(state: "PENDING_SCORE", score: "null")
+        #expect(answer.reading(now: now, calendar: calendar) == nil)
+        #expect(!answer.isFinal(now: now, calendar: calendar))
+        #expect(answer.note(now: now, calendar: calendar)?.contains("still scoring") == true)
+    }
+
+    @Test("An older night from the Mac is never shown as last night") func olderMacNightIsRefused() throws {
+        let now = date(31, 8)
+        let answer = try macNight()
+        #expect(answer.reading(now: now, calendar: calendar) == nil)
+        #expect(!answer.isFinal(now: now, calendar: calendar))
+        #expect(answer.note(now: now, calendar: calendar)?.contains("not finished") == true)
+    }
+
+    @Test("A night WHOOP could not score stops the asking and says so") func unscorableIsFinal() throws {
+        let now = date(30, 8)
+        let answer = try macNight(state: "UNSCORABLE", score: "null")
+        #expect(answer.reading(now: now, calendar: calendar) == nil)
+        #expect(answer.isFinal(now: now, calendar: calendar))
+        #expect(answer.note(now: now, calendar: calendar)?.contains("could not score") == true)
+    }
+
+    @Test("An unreachable Mac is asked again, and one never set up is not") func macFailures() {
+        let now = date(30, 8)
+        for answer in [WhoopMacAnswer.unreachable, .failed] {
+            #expect(answer.reading(now: now, calendar: calendar) == nil)
+            #expect(!answer.isFinal(now: now, calendar: calendar))
+            #expect(answer.note(now: now, calendar: calendar) != nil)
+        }
+        #expect(WhoopMacAnswer.notSetUp.isFinal(now: now, calendar: calendar))
+        #expect(WhoopMacAnswer.unreachable.note(now: now, calendar: calendar)?.contains("Tailscale") == true)
+    }
+
+    @Test("An implausible WHOOP value is dropped and the rest kept") func implausibleMacValueIsDropped() throws {
+        let reading = try macNight(score: "410").reading(now: date(30, 8), calendar: calendar)
+        #expect(reading?.recoveryScore == nil)
+        #expect(reading?.hrvMS == 62.5)
+    }
+
+    @Test("A reading saved before this version still loads") func olderSavedReadingLoads() throws {
+        let saved = #"{"night":820000000,"readAt":820003600,"restingHeartRate":52}"#
+        let reading = try JSONDecoder().decode(WhoopRecovery.self, from: Data(saved.utf8))
+        #expect(reading.restingHeartRate == 52)
+        #expect(reading.source == nil)
+        #expect(reading.recoveryScore == nil)
+    }
+
+    @Test("The Mac's address must be https") func macAddress() {
+        let expected = URL(string: "https://mac.example.ts.net/api/health/recovery")
+        #expect(WhoopMacAnswer.url(from: " mac.example.ts.net ") == expected)
+        #expect(WhoopMacAnswer.url(from: "https://mac.example.ts.net/") == expected)
+        #expect(WhoopMacAnswer.url(from: "http://mac.example.ts.net") == nil)
+        #expect(WhoopMacAnswer.url(from: "") == nil)
+        #expect(WhoopMacAnswer.url(from: "not an address") == nil)
+    }
+
+    @Test("Each value is compared with the usual one at the precision shown") func comparedWithUsual() {
+        #expect(WhoopRecovery.comparison(41, usual: 60) == "19 below usual")
+        #expect(WhoopRecovery.comparison(55.4, usual: 50) == "5 above usual")
+        #expect(WhoopRecovery.comparison(50.2, usual: 49.9) == "Same as usual")
+        #expect(WhoopRecovery.comparison(7.1, usual: 7.6, digits: 1) == "0.5 below usual")
+        #expect(WhoopRecovery.comparison(41, usual: nil) == nil)
+        #expect(WhoopRecovery.comparison(nil, usual: 60) == nil)
+    }
 }

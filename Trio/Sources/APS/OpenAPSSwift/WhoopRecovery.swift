@@ -2,8 +2,8 @@ import Foundation
 
 // MARK: - Overnight recovery
 
-/// Last night's recovery signals, read once a day from Apple Health, which is where the
-/// WHOOP app writes them.
+/// Last night's recovery signals. WHOOP's own numbers come from Evan's Mac mini, which holds the
+/// WHOOP sign-in. Apple Health, where the WHOOP app writes some of them, is the backup.
 ///
 /// Nothing here changes insulin. See `WhoopRecovery.percent(for:now:calendar:)` for why.
 /// Every field is optional because a night can be missing any of them: the strap was off
@@ -22,6 +22,27 @@ struct WhoopRecovery: Codable, Equatable {
     var oxygenSaturation: Double?
     /// Time actually asleep, not time in bed.
     var sleepHours: Double?
+    /// WHOOP's Recovery score, 0 to 100. Only the Mac has this, HRV and skin temperature.
+    var recoveryScore: Double?
+    /// Milliseconds (RMSSD).
+    var hrvMS: Double?
+    var skinTempCelsius: Double?
+    /// The middle value of Evan's earlier nights. Only the Mac has it.
+    var usual: Usual?
+    /// Where the numbers came from. Nil in a reading saved before the Mac was a source.
+    var source: Source?
+
+    enum Source: String, Codable { case whoop, appleHealth }
+
+    struct Usual: Codable, Equatable {
+        var restingHeartRate: Double?
+        var respiratoryRate: Double?
+        var oxygenSaturation: Double?
+        var sleepHours: Double?
+        var recoveryScore: Double?
+        var hrvMS: Double?
+        var skinTempCelsius: Double?
+    }
 
     // MARK: Plausibility
 
@@ -35,6 +56,9 @@ struct WhoopRecovery: Codable, Equatable {
     static let plausibleRespiratoryRate = 6.0 ... 30.0
     static let plausibleOxygenSaturation = 0.70 ... 1.0
     static let plausibleSleepHours = 0.0 ... 16.0
+    static let plausibleRecoveryScore = 0.0 ... 100.0
+    static let plausibleHRV = 1.0 ... 500.0
+    static let plausibleSkinTemp = 20.0 ... 45.0
 
     /// Returns the value if it is plausible, else nil. Call this on every reading before storing it.
     static func plausible(_ value: Double?, in range: ClosedRange<Double>) -> Double? {
@@ -44,19 +68,61 @@ struct WhoopRecovery: Codable, Equatable {
 
     /// The same reading with every implausible field dropped.
     var checked: WhoopRecovery {
-        WhoopRecovery(
-            night: night,
-            readAt: readAt,
-            restingHeartRate: Self.plausible(restingHeartRate, in: Self.plausibleRestingHeartRate),
-            respiratoryRate: Self.plausible(respiratoryRate, in: Self.plausibleRespiratoryRate),
-            oxygenSaturation: Self.plausible(oxygenSaturation, in: Self.plausibleOxygenSaturation),
-            sleepHours: Self.plausible(sleepHours, in: Self.plausibleSleepHours)
-        )
+        var copy = self
+        copy.restingHeartRate = Self.plausible(restingHeartRate, in: Self.plausibleRestingHeartRate)
+        copy.respiratoryRate = Self.plausible(respiratoryRate, in: Self.plausibleRespiratoryRate)
+        copy.oxygenSaturation = Self.plausible(oxygenSaturation, in: Self.plausibleOxygenSaturation)
+        copy.sleepHours = Self.plausible(sleepHours, in: Self.plausibleSleepHours)
+        copy.recoveryScore = Self.plausible(recoveryScore, in: Self.plausibleRecoveryScore)
+        copy.hrvMS = Self.plausible(hrvMS, in: Self.plausibleHRV)
+        copy.skinTempCelsius = Self.plausible(skinTempCelsius, in: Self.plausibleSkinTemp)
+        return copy
     }
 
     /// Whether anything at all survived the plausibility check.
     var hasAnyValue: Bool {
-        restingHeartRate != nil || respiratoryRate != nil || oxygenSaturation != nil || sleepHours != nil
+        [restingHeartRate, respiratoryRate, oxygenSaturation, sleepHours, recoveryScore, hrvMS, skinTempCelsius]
+            .contains { $0 != nil }
+    }
+
+    /// "19 below usual", at the precision the value is shown with, or nil without both numbers.
+    static func comparison(_ value: Double?, usual: Double?, digits: Int = 0) -> String? {
+        guard let value, let usual else { return nil }
+        let scale = pow(10.0, Double(digits))
+        let difference = ((value * scale).rounded() - (usual * scale).rounded()) / scale
+        guard difference != 0 else { return "Same as usual" }
+        return String(format: "%.\(digits)f", abs(difference)) + (difference < 0 ? " below usual" : " above usual")
+    }
+
+    // MARK: Main sleep
+
+    /// Longest gap between asleep spans that still counts as one night.
+    static let longestWakeInNight: TimeInterval = 3 * 3600
+
+    /// The longest sleep that ended today, or nil when none has.
+    ///
+    /// Spans are merged first, so two records of the same hour count once. Only sleep that
+    /// ended today counts: returning an older night would mark today as read and stop the
+    /// app looking again once the real night syncs.
+    static func mainSleep(
+        from spans: [DateInterval],
+        now: Date,
+        calendar: Calendar = .current
+    ) -> (start: Date, end: Date, hours: Double)? {
+        var nights: [(start: Date, end: Date, asleep: TimeInterval)] = []
+        for span in spans.sorted(by: { $0.start < $1.start }) {
+            if let last = nights.last, span.start.timeIntervalSince(last.end) <= longestWakeInNight {
+                let added = max(0, span.end.timeIntervalSince(max(span.start, last.end)))
+                nights[nights.count - 1].asleep += added
+                nights[nights.count - 1].end = max(last.end, span.end)
+            } else {
+                nights.append((span.start, span.end, span.duration))
+            }
+        }
+        return nights
+            .filter { calendar.isDate($0.end, inSameDayAs: now) }
+            .max { $0.asleep < $1.asleep }
+            .map { ($0.start, $0.end, $0.asleep / 3600) }
     }
 
     // MARK: Freshness
@@ -126,5 +192,106 @@ struct WhoopRecovery: Codable, Equatable {
         }
         // No approved curve. Reaching here means `approvedForDosing` was flipped without one.
         return neutralPercent
+    }
+}
+
+// MARK: - The Mac mini
+
+/// What West's `/api/health/recovery` page on the Mac sends: the latest night WHOOP knows about,
+/// which is not always last night.
+struct WhoopMacRecovery: Decodable, Equatable {
+    struct Values: Decodable, Equatable {
+        let recoveryScore: Double?
+        let hrvMs: Double?
+        let restingHeartRate: Double?
+        let respiratoryRate: Double?
+        let oxygenPercent: Double?
+        let skinTempC: Double?
+        let sleepHours: Double?
+    }
+
+    let night: Date
+    let scoreState: String
+    let values: Values
+    let normal: Values
+}
+
+/// What happened when the Mac was asked for last night.
+enum WhoopMacAnswer: Equatable {
+    case notSetUp
+    /// No reply at all.
+    case unreachable
+    /// A reply, but not a recovery: the Mac's own WHOOP sign-in or connection failed.
+    case failed
+    case night(WhoopMacRecovery)
+
+    /// The page to ask, from what was typed in, or nil unless it is a plain https address.
+    static func url(from typed: String) -> URL? {
+        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.contains(where: \.isWhitespace),
+              var parts = URLComponents(string: typed.contains("://") ? typed : "https://" + typed),
+              parts.scheme == "https", parts.host?.contains(".") == true
+        else { return nil }
+        parts.path = "/api/health/recovery"
+        return parts.url
+    }
+
+    /// WHOOP's reading of the night that ended today, or nil when it is older or not scored.
+    func reading(now: Date, calendar: Calendar = .current) -> WhoopRecovery? {
+        guard case let .night(mac) = self, mac.scoreState == "SCORED" else { return nil }
+        let reading = WhoopRecovery(
+            night: mac.night,
+            readAt: now,
+            restingHeartRate: mac.values.restingHeartRate,
+            respiratoryRate: mac.values.respiratoryRate,
+            oxygenSaturation: mac.values.oxygenPercent.map { $0 / 100 },
+            sleepHours: mac.values.sleepHours,
+            recoveryScore: mac.values.recoveryScore,
+            hrvMS: mac.values.hrvMs,
+            skinTempCelsius: mac.values.skinTempC,
+            usual: .init(
+                restingHeartRate: mac.normal.restingHeartRate,
+                respiratoryRate: mac.normal.respiratoryRate,
+                oxygenSaturation: mac.normal.oxygenPercent.map { $0 / 100 },
+                sleepHours: mac.normal.sleepHours,
+                recoveryScore: mac.normal.recoveryScore,
+                hrvMS: mac.normal.hrvMs,
+                skinTempCelsius: mac.normal.skinTempC
+            ),
+            source: .whoop
+        ).checked
+        return reading.isFresh(now: now, calendar: calendar) && reading.hasAnyValue ? reading : nil
+    }
+
+    /// Whether asking again today is pointless.
+    func isFinal(now: Date, calendar: Calendar = .current) -> Bool {
+        switch self {
+        case .notSetUp: return true
+        case .failed,
+             .unreachable: return false
+        case let .night(mac):
+            return calendar.isDate(mac.night, inSameDayAs: now) && ["SCORED", "UNSCORABLE"].contains(mac.scoreState)
+        }
+    }
+
+    /// Plain words for why WHOOP's own numbers are not on screen, or nil when they are.
+    func note(now: Date, calendar: Calendar = .current) -> String? {
+        switch self {
+        case .notSetUp:
+            return "Add your Mac mini's address to see your WHOOP Recovery score and HRV."
+        case .unreachable:
+            return "Could not reach the Mac mini. Check that Tailscale is on."
+        case .failed:
+            return "The Mac mini answered but could not get your WHOOP data."
+        case let .night(mac):
+            guard calendar.isDate(mac.night, inSameDayAs: now) else {
+                return "WHOOP has not finished last night yet."
+            }
+            switch mac.scoreState {
+            case "SCORED": return nil
+            case "UNSCORABLE": return "WHOOP could not score last night."
+            default: return "WHOOP is still scoring last night."
+            }
+        }
     }
 }

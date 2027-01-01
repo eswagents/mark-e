@@ -8,6 +8,8 @@ struct WhoopTesterView: View {
     /// Nine sections stacked up, most of them diagnostics. The top of the screen is kept to what
     /// Evan needs daily: whether WHOOP is connected, what mark-e did and why, and how to undo it.
     @AppStorage("whoop.showDetails") private var showDetails = false
+    @State private var macAddress = ""
+    @State private var macAddressRejected = false
 
     private var snapshot: WhoopConnectivitySnapshot {
         service.connectivity(at: max(Date(), service.freshnessTick))
@@ -51,12 +53,14 @@ struct WhoopTesterView: View {
         .onDisappear { service.stopScan() }
     }
 
-    /// Last night, read from Apple Health. Shown, not acted on: see `WhoopRecovery.approvedForDosing`.
+    /// Last night, from WHOOP by way of the Mac mini, or from Apple Health. Shown, not acted on:
+    /// see `WhoopRecovery.approvedForDosing`.
     private var recoverySection: some View {
         Section(
             header: Text("Last night"),
             footer: Text(
-                "Read from Apple Health once a morning. This changes nothing about insulin. "
+                "WHOOP's own numbers come from your Mac mini, with Apple Health as the backup. "
+                    + "This changes nothing about insulin. "
                     + "A 140-day check of your own data made glucose predictions worse when recovery "
                     + "was added, so no adjustment is built until you decide one is worth it."
             )
@@ -69,23 +73,94 @@ struct WhoopTesterView: View {
                     Task { await service.requestRecoveryAccess() }
                 }
             } else if let recovery = service.recovery {
-                recoveryRow("Resting heart rate", recovery.restingHeartRate.map { "\(Int($0.rounded())) bpm" })
-                recoveryRow("Breaths per minute", recovery.respiratoryRate.map { String(format: "%.1f", $0) })
-                recoveryRow("Blood oxygen", recovery.oxygenSaturation.map { "\(Int(($0 * 100).rounded()))%" })
-                recoveryRow("Asleep", recovery.sleepHours.map { String(format: "%.1f h", $0) })
-                LabeledContent("Effect on insulin", value: "None")
+                recoveryRows(recovery)
+            }
+            if let note = service.macNote {
+                Text(note)
+                    .font(.callout)
+                    .foregroundStyle(Color.secondary)
+                if !service.macAddress.isEmpty {
+                    Button("Ask the Mac mini again") {
+                        Task { await service.readRecovery(force: true) }
+                    }
+                }
+            }
+            macAddressField
+        }
+    }
+
+    @ViewBuilder private func recoveryRows(_ recovery: WhoopRecovery) -> some View {
+        let usual = recovery.usual
+        // Apple Health never has these three, so they are left out rather than shown as missing.
+        if recovery.source == .whoop {
+            recoveryRow("Recovery", recovery.recoveryScore, usual: usual?.recoveryScore, unit: "%")
+            recoveryRow("Heart rate variability", recovery.hrvMS, usual: usual?.hrvMS, unit: " ms")
+        }
+        recoveryRow("Resting heart rate", recovery.restingHeartRate, usual: usual?.restingHeartRate, unit: " bpm")
+        recoveryRow("Breaths per minute", recovery.respiratoryRate, usual: usual?.respiratoryRate, digits: 1)
+        recoveryRow(
+            "Blood oxygen",
+            recovery.oxygenSaturation.map { $0 * 100 },
+            usual: usual?.oxygenSaturation.map { $0 * 100 },
+            unit: "%"
+        )
+        if recovery.source == .whoop {
+            let fahrenheit = Locale.current.measurementSystem == .us
+            let shown = { (celsius: Double) in fahrenheit ? celsius * 9 / 5 + 32 : celsius }
+            recoveryRow(
+                "Skin temperature",
+                recovery.skinTempCelsius.map(shown),
+                usual: usual?.skinTempCelsius.map(shown),
+                digits: 1,
+                unit: fahrenheit ? " °F" : " °C"
+            )
+        }
+        recoveryRow("Asleep", recovery.sleepHours, usual: usual?.sleepHours, digits: 1, unit: " h")
+        LabeledContent("From", value: recovery.source == .whoop ? "WHOOP" : "Apple Health backup")
+        LabeledContent("Effect on insulin", value: "None")
+    }
+
+    /// A value and how it compares with the usual one, or plain words when there is no value.
+    /// Never a zero standing in for nothing.
+    private func recoveryRow(
+        _ label: String,
+        _ value: Double?,
+        usual: Double?,
+        digits: Int = 0,
+        unit: String = ""
+    ) -> some View {
+        LabeledContent(label) {
+            if let value {
+                VStack(alignment: .trailing) {
+                    Text(String(format: "%.\(digits)f", value) + unit)
+                    if let comparison = WhoopRecovery.comparison(value, usual: usual, digits: digits) {
+                        Text(comparison)
+                            .font(.caption)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+            } else {
+                Text("Not recorded").foregroundStyle(Color.secondary)
             }
         }
     }
 
-    /// A value, or plain words when WHOOP did not write that one. Never a zero standing in for nothing.
-    @ViewBuilder private func recoveryRow(_ label: String, _ value: String?) -> some View {
-        if let value {
-            LabeledContent(label, value: value)
-        } else {
-            LabeledContent(label) {
-                Text("Not recorded").foregroundStyle(Color.secondary)
+    @ViewBuilder private var macAddressField: some View {
+        TextField("Mac mini address", text: $macAddress)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.URL)
+            .submitLabel(.done)
+            .onAppear { macAddress = service.macAddress }
+            .onSubmit {
+                macAddressRejected = !service.setMacAddress(macAddress)
+                guard !macAddressRejected else { return }
+                Task { await service.readRecovery(force: true) }
             }
+        if macAddressRejected {
+            Text("That is not an https address, so it was not saved.")
+                .font(.callout)
+                .foregroundStyle(Color.red)
         }
     }
 

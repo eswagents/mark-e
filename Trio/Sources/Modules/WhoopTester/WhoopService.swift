@@ -212,6 +212,10 @@ final class WhoopService: NSObject, ObservableObject {
     /// The insulin percentage in use right now, and the workout it follows.
     @Published private(set) var scale: WhoopInsulinScale?
     @Published private(set) var recovery: WhoopRecovery?
+    /// What the Mac mini said the last time it was asked. Nil until then.
+    @Published private(set) var macAnswer: WhoopMacAnswer?
+    /// Typed in on the WHOOP screen, never built in: this repository is public.
+    @Published private(set) var macAddress: String
     @Published private(set) var learner = WhoopLearner()
     @Published private(set) var sessionLedger = WhoopSessionLedger()
     @Published private(set) var diagnostics = WhoopDiagnosticsLog()
@@ -258,9 +262,10 @@ final class WhoopService: NSObject, ObservableObject {
         static let lastReconnectResult = "whoop.lastReconnectResult"
         static let recovery = "whoop.recovery"
         static let recoveryReadDay = "whoop.recoveryReadDay"
+        static let macAddress = "whoop.macAddress"
     }
 
-    /// How long to wait before looking in Health again on a morning that had nothing yet.
+    /// How long to wait before looking again on a day that had nothing final yet.
     private static let recoveryRetryInterval: TimeInterval = 600
 
     private static let restoreIdentifier = "mark-e.whoop.central"
@@ -271,8 +276,8 @@ final class WhoopService: NSObject, ObservableObject {
     private let resolver: Resolver
     private let gym: WhoopGymTarget
     private let defaults: UserDefaults
-    private let recoveryReader = WhoopRecoveryReader()
-    /// Guards against re-reading Health on every refresh. The WHOOP screen refreshes every
+    private let recoveryReader: WhoopRecoveryReader
+    /// Guards against asking again on every refresh. The WHOOP screen refreshes every
     /// five seconds, and a morning with nothing synced yet has nothing to mark as done.
     private var lastRecoveryAttempt: Date?
     private var isReadingRecovery = false
@@ -308,9 +313,16 @@ final class WhoopService: NSObject, ObservableObject {
     private var demoTimer: Timer?
     private var subscriptions = Set<AnyCancellable>()
 
-    init(resolver: Resolver, defaults: UserDefaults = .standard, gym: WhoopGymTarget? = nil) {
+    init(
+        resolver: Resolver,
+        defaults: UserDefaults = .standard,
+        gym: WhoopGymTarget? = nil,
+        recoveryReader: WhoopRecoveryReader = WhoopRecoveryReader()
+    ) {
         self.resolver = resolver
         self.defaults = defaults
+        self.recoveryReader = recoveryReader
+        macAddress = defaults.string(forKey: Key.macAddress) ?? ""
         self.gym = gym ?? WhoopGymTarget(resolver: resolver)
         maxHeartRate = defaults.integer(forKey: Key.maxHeartRate)
         super.init()
@@ -350,17 +362,33 @@ final class WhoopService: NSObject, ObservableObject {
         WhoopRecovery.staleReason(for: recovery, now: Date())
     }
 
+    /// Why WHOOP's own numbers are not on screen, or nil when they are.
+    var macNote: String? {
+        let now = Date()
+        if recovery?.source == .whoop, recovery?.isFresh(now: now) == true { return nil }
+        return macAnswer?.note(now: now)
+    }
+
+    /// Saves where the Mac mini is. Blank clears it. False, and nothing saved, unless it is https.
+    func setMacAddress(_ typed: String) -> Bool {
+        let typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard typed.isEmpty || WhoopMacAnswer.url(from: typed) != nil else { return false }
+        macAddress = typed
+        defaults.set(typed, forKey: Key.macAddress)
+        return true
+    }
+
     /// Asks Apple Health for read access to the recovery signals, then reads straight away.
     @MainActor func requestRecoveryAccess() async {
         try? await recoveryReader.requestPermission()
         await readRecovery(at: Date(), force: true)
     }
 
-    /// Reads last night's recovery at most once a local day.
+    /// Reads last night's recovery from the Mac, or from Apple Health when the Mac has none.
     ///
-    /// `force` is for the button. The daily path never re-reads a day it already has, and on a
-    /// morning with nothing synced yet it waits ten minutes between looks, so the WHOOP screen's
-    /// five-second refresh cannot turn into a HealthKit query every five seconds.
+    /// `force` is for the buttons. The daily path stops once a day's answer is final, and until
+    /// then waits ten minutes between looks, so the WHOOP screen's five-second refresh cannot
+    /// turn into a request every five seconds.
     @MainActor func readRecovery(at now: Date = Date(), force: Bool = false) async {
         let today = Self.day(now)
         guard force || defaults.string(forKey: Key.recoveryReadDay) != today else { return }
@@ -371,16 +399,18 @@ final class WhoopService: NSObject, ObservableObject {
         lastRecoveryAttempt = now
         isReadingRecovery = true
         defer { isReadingRecovery = false }
-        guard let reading = await recoveryReader.readLastNight(now: now) else {
-            // Mark the attempt only once the deadline has passed, so a 6am miss is retried
-            // later in the morning rather than written off for the day.
-            if Calendar.current.component(.hour, from: now) >= WhoopRecovery.deadlineHour {
-                defaults.set(today, forKey: Key.recoveryReadDay)
-            }
-            return
+        let answer = await recoveryReader.askMac(WhoopMacAnswer.url(from: macAddress))
+        macAnswer = answer
+        var found = answer.reading(now: now)
+        if found == nil {
+            // WHOOP's own reading of this night, once in hand, beats the backup.
+            if recovery?.source == .whoop, recovery?.isFresh(now: now) == true { return }
+            found = await recoveryReader.readLastNight(now: now, calendar: .current)
         }
+        // Nothing yet is never marked as done, however late it is: some nights end after noon.
+        guard let reading = found else { return }
         recovery = reading
-        defaults.set(today, forKey: Key.recoveryReadDay)
+        if answer.isFinal(now: now) { defaults.set(today, forKey: Key.recoveryReadDay) }
         if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Key.recovery) }
     }
 
@@ -809,8 +839,9 @@ final class WhoopService: NSObject, ObservableObject {
             workoutEnded(at: end, localID: activeID, startedAt: activeStart)
         }
         confirmSafety()
+        // On its own, because it can wait on the network and the checks below end insulin targets.
+        Task { @MainActor in await readRecovery(at: now) }
         Task { @MainActor in
-            await readRecovery(at: now)
             do {
                 try await learnIfDue()
                 try await gym.keepOffNightscout()

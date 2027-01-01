@@ -69,9 +69,14 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
 
 ## Overnight recovery, which changes nothing
 
-The app reads four things out of Apple Health each morning, which is where the WHOOP app writes
-them: resting heart rate, breathing rate, blood oxygen, and time asleep. They are shown on the
-WHOOP screen under **Details → Last night**.
+Each morning the app asks Evan's own Mac for WHOOP's numbers: Recovery score, heart rate
+variability, resting heart rate, breathing rate, blood oxygen, skin temperature and time asleep,
+each compared with his usual over the last month. They are shown on the WHOOP screen under
+**Details → Last night**, with where they came from.
+
+If the Mac cannot be reached, or WHOOP has not scored the night yet, the app shows what the WHOOP
+app wrote to Apple Health instead (resting heart rate, breathing rate, blood oxygen, time asleep),
+labels it as the backup, and asks the Mac again every ten minutes.
 
 **None of it touches insulin.** `WhoopRecovery.approvedForDosing` is `false`, and `percent` has no
 curve to apply, so every input returns 100 (no change). Two reasons it stays that way:
@@ -88,9 +93,9 @@ rate of 0, blood oxygen given as 96 instead of 0.96, 30 hours of sleep) is dropp
 clamped; and if nothing fresh has arrived by noon local time the screen says so instead of
 showing yesterday's night as if it were last night.
 
-This deliberately does **not** use the WHOOP API. That would need an OAuth client secret and a
-rotating refresh token, so a server, and its terms forbid use in a medical device. The cost is
-that Apple Health carries no HRV and no WHOOP Recovery score. Workouts are not read from Health
+The app itself never signs in to WHOOP and holds no WHOOP secret. The Mac does that, over a
+private network. Its address is typed in on the WHOOP screen and is never written into this
+repository. Left blank, the app uses Apple Health alone. Workouts are not read from Health
 either: WHOOP logs one up to 20 minutes late, so it would arrive after the cut it was meant to
 trigger was needed. Workouts come over Bluetooth instead, live.
 

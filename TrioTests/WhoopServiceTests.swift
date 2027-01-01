@@ -1030,3 +1030,94 @@ import Testing
         #expect(audit.entries.suffix(3).map(\.stage) == [.blocked, .enacted, .cancelled])
     }
 }
+
+/// Answers in place of the Mac mini and Apple Health.
+private final class StubRecoveryReader: WhoopRecoveryReader {
+    var mac: WhoopMacAnswer = .notSetUp
+    var health: WhoopRecovery?
+    private(set) var asked = 0
+
+    override func askMac(_: URL?) async -> WhoopMacAnswer {
+        asked += 1
+        return mac
+    }
+
+    override func readLastNight(now _: Date, calendar _: Calendar) async -> WhoopRecovery? { health }
+}
+
+@Suite("WHOOP recovery source") @MainActor struct WhoopRecoverySourceTests {
+    private let reader = StubRecoveryReader()
+    private let defaults: UserDefaults
+    private let service: WhoopService
+    private let morning: Date
+
+    init() throws {
+        defaults = try #require(UserDefaults(suiteName: "whoop.recovery.\(UUID().uuidString)"))
+        service = WhoopService(resolver: Assembler([]).resolver, defaults: defaults, recoveryReader: reader)
+        morning = try #require(Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()))
+    }
+
+    private func macNight(_ state: String = "SCORED") -> WhoopMacAnswer {
+        let values = WhoopMacRecovery.Values(
+            recoveryScore: 41, hrvMs: 62, restingHeartRate: 55, respiratoryRate: 15,
+            oxygenPercent: 96, skinTempC: 33, sleepHours: 7
+        )
+        return .night(.init(night: morning.addingTimeInterval(-3600), scoreState: state, values: values, normal: values))
+    }
+
+    private func healthNight() -> WhoopRecovery {
+        WhoopRecovery(
+            night: morning.addingTimeInterval(-3600), readAt: morning,
+            restingHeartRate: 52, respiratoryRate: nil, oxygenSaturation: nil, sleepHours: 7, source: .appleHealth
+        )
+    }
+
+    @Test("A scored night is kept and not asked for again that day") func scoredIsKept() async {
+        reader.mac = macNight()
+        await service.readRecovery(at: morning)
+        #expect(service.recovery?.recoveryScore == 41)
+        await service.readRecovery(at: morning.addingTimeInterval(3600))
+        #expect(reader.asked == 1)
+        let relaunched = WhoopService(resolver: Assembler([]).resolver, defaults: defaults, recoveryReader: reader)
+        #expect(relaunched.recovery?.source == .whoop)
+    }
+
+    @Test("While WHOOP is scoring, the backup shows and is then replaced") func pendingThenScored() async {
+        reader.mac = macNight("PENDING_SCORE")
+        reader.health = healthNight()
+        await service.readRecovery(at: morning)
+        #expect(service.recovery?.source == .appleHealth)
+        reader.mac = macNight()
+        await service.readRecovery(at: morning.addingTimeInterval(60)) // too soon to ask again
+        #expect(reader.asked == 1)
+        await service.readRecovery(at: morning.addingTimeInterval(601))
+        #expect(service.recovery?.source == .whoop)
+    }
+
+    @Test("The backup never replaces WHOOP's own reading of the same night") func backupDoesNotReplaceWhoop() async {
+        reader.mac = macNight()
+        await service.readRecovery(at: morning)
+        reader.mac = .unreachable
+        reader.health = healthNight()
+        await service.readRecovery(at: morning.addingTimeInterval(700), force: true)
+        #expect(service.recovery?.source == .whoop)
+    }
+
+    @Test("Sleeping past noon is not written off for the day") func lateSleepIsStillRead() async {
+        let afternoon = morning.addingTimeInterval(5 * 3600)
+        await service.readRecovery(at: afternoon)
+        #expect(service.recovery == nil)
+        reader.health = healthNight()
+        await service.readRecovery(at: afternoon.addingTimeInterval(601))
+        #expect(service.recovery?.restingHeartRate == 52)
+    }
+
+    @Test("Only an https address is saved, and clearing it is allowed") func macAddressIsChecked() {
+        #expect(!service.setMacAddress("http://mac.example.ts.net"))
+        #expect(service.macAddress == "")
+        #expect(service.setMacAddress("mac.example.ts.net"))
+        #expect(service.macAddress == "mac.example.ts.net")
+        #expect(service.setMacAddress(" "))
+        #expect(service.macAddress == "")
+    }
+}
