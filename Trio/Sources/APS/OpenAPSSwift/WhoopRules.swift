@@ -683,6 +683,70 @@ struct WhoopInsulinCurve {
     }
 }
 
+/// What a cut delivered as a temp target leaves behind, so the learner can score it later.
+///
+/// The percentage route is scored from its saved `WhoopInsulinScale`. The target route cannot save
+/// one: `WhoopInsulinScale.current()` is what the algorithm reads to scale insulin, and
+/// `WhoopService.percentNow` puts it on the Home badge. A scale written only so the learner would
+/// find it would make the badge claim a percentage cut on top of the target that is really
+/// running. Nothing on a dosing path reads this record; it carries only the window to score.
+struct WhoopObservation: Codable, Equatable {
+    static let key = "whoop.observation"
+
+    /// The workout this followed. The learner reads glucose from here.
+    var workoutEnd: Date
+
+    /// When the learner stops reading glucose for this workout, matching the percentage route so a
+    /// lesson means the same thing whichever way the cut was delivered.
+    var end: Date { workoutEnd.addingTimeInterval(WhoopInsulinScale.observationHours * 3600) }
+}
+
+/// A finished cut waiting to be scored, and which stored record to clear once it has been.
+enum WhoopDue: Equatable {
+    case percentage(WhoopInsulinScale)
+    case target(WhoopObservation)
+
+    var workoutEnd: Date {
+        switch self {
+        case let .percentage(scale): return scale.workoutEnd
+        case let .target(observation): return observation.workoutEnd
+        }
+    }
+
+    /// When the learner stops reading glucose for this workout.
+    var end: Date {
+        switch self {
+        case let .percentage(scale): return scale.end
+        case let .target(observation): return observation.end
+        }
+    }
+
+    /// How long past the deadline a window is kept while its glucose may still be arriving.
+    ///
+    /// Trio reads glucose from Nightscout, which backfills once the phone has been online again.
+    /// The learner runs the moment the six hours are up, so a window that was merely late looked
+    /// exactly like one that was never covered, and was discarded for good. Waiting costs nothing:
+    /// the cut it is scoring finished three hours before the window even closed.
+    static let grace: TimeInterval = 6 * 3600
+
+    /// When an uncovered window stops being worth waiting for.
+    var givingUpAt: Date { end.addingTimeInterval(Self.grace) }
+
+    /// Whether a window whose glucose is still incomplete should be kept rather than dropped.
+    func isWorthRetrying(at now: Date) -> Bool { now < givingUpAt }
+
+    /// The window to score now, if either record has reached its deadline.
+    ///
+    /// The older workout comes first. The learner only accepts workouts in order, so scoring the
+    /// newer one first would throw the older one away.
+    static func pick(scale: WhoopInsulinScale?, observation: WhoopObservation?, now: Date) -> WhoopDue? {
+        [scale.map(WhoopDue.percentage), observation.map(WhoopDue.target)]
+            .compactMap { $0 }
+            .filter { now >= $0.end }
+            .min { $0.workoutEnd < $1.workoutEnd }
+    }
+}
+
 struct WhoopLearner: Codable, Equatable {
     static let key = "whoop.learner"
     static let maxCut = 30
@@ -734,6 +798,9 @@ struct WhoopLearner: Codable, Equatable {
         // Older stored lessons have neither of the fields above nor the one below.
         /// The remembered estimates before this workout was added, so undo can restore them.
         var priorEstimates: [Int]?
+        /// Whether glucose went under `floor`. Not the same as needing a cut: a low that no insulin
+        /// given since the workout could have caused needs none.
+        var wentLow: Bool?
         var id: Date { date }
     }
 
@@ -748,16 +815,20 @@ struct WhoopLearner: Codable, Equatable {
     /// Records what one workout needed and moves the cut to the chosen percentile of recent
     /// workouts. Because every workout contributes, including the many that needed nothing,
     /// the cut settles where his own history puts it instead of drifting to a limit.
-    mutating func learn(from date: Date, needed: Double) {
+    mutating func learn(from date: Date, needed: Double, wentLow: Bool? = nil) {
         guard lessons.first.map({ date > $0.date }) ?? true else { return }
         let before = cut
+        let prior = estimates
         let asPercent = Int((needed * 100).rounded())
+        let wentLow = wentLow ?? (asPercent > 0)
         estimates.append(min(Self.maxCut, max(0, asPercent)))
         estimates = Array(estimates.suffix(Self.remembered))
         cut = Self.chosen(from: estimates) ?? before
 
         let reason: String
-        if asPercent == 0 {
+        if asPercent == 0, wentLow {
+            reason = "Went under \(Int(Self.floor)), but less insulin after this workout would not have helped."
+        } else if asPercent == 0 {
             reason = "Nothing went low, so this workout needed no cut."
         } else if asPercent >= Self.maxCut {
             reason = "Would have needed the full \(Self.maxCut)% to hold 80."
@@ -771,7 +842,8 @@ struct WhoopLearner: Codable, Equatable {
                 cutBefore: before,
                 cutAfter: cut,
                 reason: reason + " Now \(cut)%, from the last \(estimates.count) workouts.",
-                priorEstimates: estimates.count > 1 ? Array(estimates.dropLast()) : []
+                priorEstimates: prior,
+                wentLow: wentLow
             ),
             at: 0
         )
@@ -807,11 +879,94 @@ struct WhoopLearner: Codable, Equatable {
     /// Puts the cut back to what it was before this lesson, and drops it from the list.
     mutating func undo(_ lesson: Lesson) {
         guard lessons.first == lesson else { return }
-        cut = lesson.cutBefore
+        cut = lesson.priorEstimates.map { Self.chosen(from: $0) ?? Self.startingCut } ?? lesson.cutBefore
         agreeing = lesson.priorAgreement ?? 0
         lastDirection = lesson.priorDirection ?? 0
         if let priorEstimates = lesson.priorEstimates { estimates = priorEstimates }
         lessons.removeFirst()
+    }
+
+    /// Takes back what one workout taught, for a session Evan later says was not a workout.
+    mutating func forget(workoutEnding end: Date) {
+        guard let index = lessons.firstIndex(where: { abs($0.date.timeIntervalSince(end)) < 1 }) else { return }
+        let forgotten = lessons.remove(at: index)
+        // Lessons run newest first and estimates newest last.
+        guard index < estimates.count else { return }
+        let newer = Array(estimates.suffix(index))
+        // Built from what came before it, which also brings back an estimate it had pushed out.
+        let older = forgotten.priorEstimates ?? Array(estimates.dropLast(index + 1))
+        estimates = Array((older + newer).suffix(Self.remembered))
+        cut = Self.chosen(from: estimates) ?? Self.startingCut
+        // Each later lesson remembers the estimates before it, for undo, so it leaves those too.
+        for later in 0 ..< index {
+            lessons[later].priorEstimates = Array((older + newer.prefix(index - later - 1)).suffix(Self.remembered))
+        }
+    }
+}
+
+/// What the learner knows and how sure it is, for the WHOOP screen. Nothing here doses.
+struct WhoopLearningSummary: Equatable {
+    struct Kind: Equatable, Identifiable {
+        let label: WhoopActivityLabel
+        let workouts: Int
+        /// How many dipped under `WhoopLearner.floor`. Nil when none of them recorded it.
+        let wentLow: Int?
+        var id: String { label.rawValue }
+    }
+
+    /// Fewer workouts than this are never called settled, however well they agree.
+    static let enoughWorkouts = 10
+    /// The most the next workout may move a cut that is called settled, in percentage points.
+    static let settledWithin = 3
+
+    let workouts: Int
+    /// Where one more workout could put the cut: from one that needed nothing to one that needed the most.
+    let afterNext: ClosedRange<Int>
+    /// Most workouts first.
+    let kinds: [Kind]
+
+    var confidence: String {
+        guard workouts > 0 else { return "Starting value. Nothing learned yet." }
+        if afterNext.upperBound - afterNext.lowerBound > Self.settledWithin {
+            return "Still learning. Your next workout could move it to anywhere from "
+                + "\(afterNext.lowerBound)% to \(afterNext.upperBound)%."
+        }
+        return workouts < Self.enoughWorkouts
+            ? "Still learning. Too few workouts to be sure."
+            : "Settled. One more workout would barely move it."
+    }
+}
+
+extension Array where Element == WhoopSessionRecord {
+    /// The session this phone saw end at that moment, which is how a lesson is matched to one.
+    func detected(endingAt end: Date) -> WhoopSessionRecord? {
+        first { $0.detectedEnd.map { abs($0.timeIntervalSince(end)) < 1 } ?? false }
+    }
+}
+
+extension WhoopLearner {
+    /// Kinds come from the session ledger at the time of asking, so Evan's later corrections count.
+    func summary(sessions: [WhoopSessionRecord]) -> WhoopLearningSummary {
+        func cutAfterNext(needing needed: Int) -> Int {
+            Self.chosen(from: Array((estimates + [needed]).suffix(Self.remembered))) ?? cut
+        }
+        // Only the workouts the cut is still drawn from, so the kinds add up to the total.
+        let byKind = Dictionary(grouping: lessons.prefix(estimates.count)) { lesson in
+            sessions.detected(endingAt: lesson.date)?.resolvedLabel ?? .unknown
+        }
+        return WhoopLearningSummary(
+            workouts: estimates.count,
+            afterNext: cutAfterNext(needing: 0) ... cutAfterNext(needing: Self.maxCut),
+            kinds: byKind.map { label, lessons in
+                let known = lessons.compactMap(\.wentLow)
+                return .init(
+                    label: label,
+                    workouts: lessons.count,
+                    wentLow: known.isEmpty ? nil : known.filter { $0 }.count
+                )
+            }
+            .sorted { ($0.workouts, $1.id) > ($1.workouts, $0.id) }
+        )
     }
 }
 
@@ -872,6 +1027,55 @@ struct WhoopSession: Codable, Equatable {
 }
 
 enum WhoopWindow {
+    /// The longest gap between two loops that still counts as a full record, in seconds.
+    static let longestLoopGap: TimeInterval = 30 * 60
+
+    /// Whether the loop ran often enough to know how much insulin acted. Missed glucose arrives
+    /// later but missed loops never do, and counting too little insulin overstates the cut needed.
+    static func isCovered(byLoops loops: [Date], from start: Date, to end: Date) -> Bool {
+        let times = [start] + loops.filter { $0 > start && $0 < end }.sorted() + [end]
+        return zip(times, times.dropFirst()).allSatisfy { $1.timeIntervalSince($0) <= longestLoopGap }
+    }
+
+    /// What one loop asked of the pump. No rate means it left the pump as it was.
+    struct BasalOrder {
+        let date: Date
+        let rate: Double?
+        let minutes: Double?
+    }
+
+    /// The basal that ran between `start` and `end`, one dose per loop, in date order.
+    ///
+    /// A loop content with the running rate stores none. Reading that as zero would lose most of
+    /// the insulin and make every low look like it needed a bigger cut. So a rate runs until it is
+    /// replaced, cancelled or out of time, and then the pump is back on its schedule.
+    static func basal(
+        _ orders: [BasalOrder],
+        from start: Date,
+        to end: Date,
+        scheduled: (Date) -> Double
+    ) -> [(date: Date, units: Double)] {
+        guard let first = orders.first else { return [] }
+        // With no loop before `start`, the schedule was running until the first one.
+        let orders = [BasalOrder(date: min(start, first.date), rate: nil, minutes: nil)] + orders
+        var running: (rate: Double, until: Date)?
+        var doses: [(date: Date, units: Double)] = []
+        for (index, order) in orders.enumerated() {
+            if let rate = order.rate {
+                let minutes = order.minutes ?? 30
+                running = minutes > 0 ? (rate, order.date.addingTimeInterval(minutes * 60)) : nil
+            }
+            let from = max(order.date, start)
+            let to = min(index + 1 < orders.count ? orders[index + 1].date : end, end)
+            guard to > from else { continue }
+            let back = min(max(running?.until ?? from, from), to)
+            let units = ((running?.rate ?? 0) * back.timeIntervalSince(from) + scheduled(back) * to.timeIntervalSince(back)) /
+                3600
+            if units > 0 { doses.append((date: from, units: units)) }
+        }
+        return doses
+    }
+
     // Use one median per five-minute interval. Require at least 9 of 12 in every hour.
     static func values(_ readings: [(Date, Double)], since start: Date) -> [Double]? {
         var bins = Array(repeating: [Double](), count: 72)

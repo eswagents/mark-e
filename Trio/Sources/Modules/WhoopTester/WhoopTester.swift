@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -20,6 +21,7 @@ struct WhoopTesterView: View {
         Form {
             if service.questionAsked != nil { questionSection }
             if current.troubleshooting != .none { troubleshootingSection(current) }
+            morningSection
             heartRateSection(current)
             insulinSection
             Section {
@@ -28,8 +30,8 @@ struct WhoopTesterView: View {
                 }
                 .accessibilityHint(
                     showDetails
-                        ? "Hides learning, past sessions, scores, history and Bluetooth"
-                        : "Shows learning, past sessions, scores, history and Bluetooth"
+                        ? "Hides last night in full, learning, past sessions, scores, history and Bluetooth"
+                        : "Shows last night in full, learning, past sessions, scores, history and Bluetooth"
                 )
             }
             if showDetails {
@@ -55,6 +57,46 @@ struct WhoopTesterView: View {
 
     /// Last night, from WHOOP by way of the Mac mini, or from Apple Health. Shown, not acted on:
     /// see `WhoopRecovery.approvedForDosing`.
+    /// Last night at a glance. Every number, and where it came from, is under Details.
+    private var morningSection: some View {
+        Section(header: Text("This morning")) {
+            if let note = service.recoveryNote {
+                Text(note).foregroundStyle(.secondary)
+            } else if let recovery = service.recovery {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let score = recovery.recoveryScore {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Recovery \(Int(score.rounded()))%").font(.title2.bold())
+                            Spacer()
+                            if let comparison = WhoopRecovery.comparison(score, usual: recovery.usual?.recoveryScore) {
+                                Text(comparison).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if let glance = recovery.atAGlance { Text(glance).font(.subheadline) }
+                    Text([recovery.summary, "This does not change your insulin."].compactMap { $0 }.joined(separator: " "))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if let recent = recovery.recent, recent.compactMap(\.recoveryScore).count > 1 {
+                    WhoopRecoveryTrend(nights: recent, usual: recovery.usual?.recoveryScore)
+                }
+                if let unusual = recovery.unusualNote {
+                    Label(unusual, systemImage: "info.circle").font(.subheadline)
+                }
+                if recovery.source != .whoop {
+                    Text("From Apple Health, the backup. It has no Recovery score.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let note = service.macNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(Color.chart)
+    }
+
     private var recoverySection: some View {
         Section(
             header: Text("Last night"),
@@ -79,14 +121,16 @@ struct WhoopTesterView: View {
                 Text(note)
                     .font(.callout)
                     .foregroundStyle(Color.secondary)
-                if !service.macAddress.isEmpty {
-                    Button("Ask the Mac mini again") {
-                        Task { await service.readRecovery(force: true) }
-                    }
+            }
+            // Always offered: WHOOP can change a score after the first answer of the day.
+            if !service.macAddress.isEmpty {
+                Button("Ask the Mac mini again") {
+                    Task { await service.readRecovery(force: true) }
                 }
             }
             macAddressField
         }
+        .listRowBackground(Color.chart)
     }
 
     @ViewBuilder private func recoveryRows(_ recovery: WhoopRecovery) -> some View {
@@ -146,17 +190,20 @@ struct WhoopTesterView: View {
     }
 
     @ViewBuilder private var macAddressField: some View {
-        TextField("Mac mini address", text: $macAddress)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .keyboardType(.URL)
-            .submitLabel(.done)
-            .onAppear { macAddress = service.macAddress }
-            .onSubmit {
-                macAddressRejected = !service.setMacAddress(macAddress)
-                guard !macAddressRejected else { return }
-                Task { await service.readRecovery(force: true) }
-            }
+        LabeledContent("Mac mini address") {
+            TextField("https://", text: $macAddress)
+                .multilineTextAlignment(.trailing)
+        }
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .keyboardType(.URL)
+        .submitLabel(.done)
+        .onAppear { macAddress = service.macAddress }
+        .onSubmit {
+            macAddressRejected = !service.setMacAddress(macAddress)
+            guard !macAddressRejected else { return }
+            Task { await service.readRecovery(force: true) }
+        }
         if macAddressRejected {
             Text("That is not an https address, so it was not saved.")
                 .font(.callout)
@@ -340,7 +387,7 @@ struct WhoopTesterView: View {
                 // A cut that only reacts to a finished workout cannot take back insulin already given.
                 Button("Gym in about an hour") { service.startEarlyGym() }.disabled(service.isBusy)
             }
-            if let scale = service.scale {
+            if let scale = service.scale, Date() < scale.end {
                 LabeledContent("Experimental profile scale") {
                     Text("\(service.percentNow)% requested until ") + Text(scale.end, style: .time)
                 }
@@ -400,13 +447,31 @@ struct WhoopTesterView: View {
     private func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 
     private var learningSection: some View {
-        Section(
+        let learned = service.learner.summary(sessions: service.sessionLedger.sessions)
+        return Section(
             header: Text("Learning"),
             footer: Text(
-                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. Swipe a change away to undo it."
+                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. All workouts share this one cut. Lifting and back-to-back sessions get all of it and other workouts get half. A walk on its own gets none and teaches nothing. Dismissed sessions teach nothing either. Swipe a change away to undo it."
             )
         ) {
             LabeledContent("Cut after a workout", value: "\(service.learner.cut)%")
+            if learned.workouts > 0 {
+                LabeledContent("Learned from", value: workoutCount(learned.workouts))
+                Text(learned.confidence).font(.subheadline).foregroundStyle(.secondary)
+            }
+            if let note = service.learningNote {
+                Text(note).font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(learned.kinds) { kind in
+                LabeledContent(sessionLabel(kind.label)) {
+                    VStack(alignment: .trailing) {
+                        Text(workoutCount(kind.workouts))
+                        if let low = kind.wentLow {
+                            Text("\(low) went under \(Int(WhoopLearner.floor))").font(.caption)
+                        }
+                    }
+                }
+            }
             ForEach(service.learner.lessons.prefix(10)) { lesson in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
@@ -433,6 +498,8 @@ struct WhoopTesterView: View {
         }
         .listRowBackground(Color.chart)
     }
+
+    private func workoutCount(_ count: Int) -> String { count == 1 ? "1 workout" : "\(count) workouts" }
 
     private var recentSessionsSection: some View {
         let recent = Array(service.sessionLedger.sessions.sorted {
@@ -867,5 +934,60 @@ struct WhoopHistorySection: View {
     private func display(_ value: Double?, _ unit: String) -> String {
         guard let value else { return "Unavailable" }
         return value.formatted(.number.precision(.fractionLength(0 ... 1))) + unit
+    }
+}
+
+/// Recovery over the last week, this morning emphasised, with the usual score as a dashed line.
+private struct WhoopRecoveryTrend: View {
+    let nights: [WhoopMacRecovery.Night]
+    let usual: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Chart {
+                if let usual {
+                    RuleMark(y: .value("Usual", usual))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(nights, id: \.night) { night in
+                    if let score = night.recoveryScore {
+                        BarMark(
+                            x: .value("Night", night.night, unit: .day),
+                            y: .value("Recovery", score),
+                            width: .fixed(18),
+                            stacking: .unstacked
+                        )
+                        .cornerRadius(4)
+                        .foregroundStyle(Color.accentColor.opacity(night.night == nights.last?.night ? 1 : 0.4))
+                        // Every bar is labelled because a touch screen has no hover to read a value with.
+                        .annotation(position: .top, spacing: 2) {
+                            Text("\(Int(score.rounded()))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 2)
+                                .background(Color.chart)
+                        }
+                    }
+                }
+            }
+            .chartYScale(domain: 0 ... 110)
+            .chartYAxis(.hidden)
+            .chartXAxis {
+                AxisMarks(values: .stride(by: .day)) { _ in
+                    AxisValueLabel(format: .dateTime.weekday(.abbreviated), centered: true)
+                }
+            }
+            .frame(height: 110)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Recovery over the last \(nights.count) nights")
+            .accessibilityValue(nights.map { night in
+                let day = night.night.formatted(.dateTime.weekday(.wide))
+                return night.recoveryScore.map { "\(day) \(Int($0.rounded())) percent" } ?? "\(day) not recorded"
+            }.joined(separator: ", "))
+            if let usual {
+                Text("Dashed line: your usual, \(Int(usual.rounded()))%").font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }

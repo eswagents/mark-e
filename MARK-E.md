@@ -37,9 +37,28 @@ sessions clustered together, not from every session:
 | Session | Cut |
 |---|---|
 | Lifting | the full learned cut |
-| A second session within 6 hours, of any kind | the full learned cut |
+| A second session within 6 hours, of any kind (one dismissed as not a workout does not count as the first) | the full learned cut |
 | A walk on its own | none; isolated walks showed no extra risk |
 | Cardio, or anything unlabelled | half, and the screen says it is untested |
+
+**Both dynamic ISF formulas work, and both teach it.** Sigmoid gets the cut as a percentage and
+Logarithmic gets it as a temp target, because that is the form each one can deliver. WHOOP never
+changes which formula is chosen. A cut too small to send as a target changes no insulin, but the
+workout is still learned from. Without that, a cut learned down to a few percent would stay there.
+
+**What it refuses to learn from.** A workout needs six hours of glucose and of loop records. Late
+glucose is waited for, up to six more hours. Missed loops never arrive, and would make the insulin
+look smaller and the cut look bigger than it was, so a gap of more than 30 minutes means no lesson.
+A session dismissed as not a workout teaches nothing, and takes back what it taught if it was
+already learned from, unless it is put back. Two workouts close together are both learned from,
+oldest first. A loop that leaves the running rate alone stores none, so the insulin is counted from
+the last rate set until it runs out, then from the basal schedule. Loops the pump refused do not
+count as records, so a suspended or empty pump teaches nothing. Neither does Open Loop, where
+nothing is delivered: learning needs Closed Loop on the Pump Simulator.
+
+**Details → Learning** shows the cut, how many workouts it came from, each kind of workout and how
+many went under 80, and how sure it is. "Still learning" gives the range the very next workout could
+move the cut to. "Settled" needs at least ten workouts and a next step of three points or less.
 
 ## The gates and caps
 
@@ -52,7 +71,10 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
   is enacted, not only when the cut started, because settings can change mid-loop.
 - **Capped at 30%**, and the algorithm clamps anything stored outside 70–100% back into range.
 - **Expires on its own.** The cut holds at full strength for 90 minutes, then fades to nothing by
-  3 hours. A temp target carries its own duration, so it still ends if the app never runs again.
+  3 hours after the workout. On Logarithmic it is one flat temp target that stops at the same moment,
+  counted from the workout and not from when the app noticed it, and a workout noticed later than that
+  gets no cut. A second workout's cut replaces the first's and runs until 3 hours after the second.
+  A Gym target, or one set by hand, is left alone. A temp target carries its own duration, so it still ends if the app never runs again.
 - **Fails safe.** Stale heart rate (older than 2 minutes), a disconnected strap, implausible
   readings, or settings that cannot be read all mean no adjustment. No change is always the
   default; the app returns to normal insulin rather than carrying on with an old number.
@@ -71,8 +93,14 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
 
 Each morning the app asks Evan's own Mac for WHOOP's numbers: Recovery score, heart rate
 variability, resting heart rate, breathing rate, blood oxygen, skin temperature and time asleep,
-each compared with his usual over the last month. They are shown on the WHOOP screen under
-**Details → Last night**, with where they came from.
+each compared with his usual over the last month. **This morning**, at the top of the WHOOP screen,
+gives the short version: the score, one plain sentence, and the last week as a small chart.
+Every number, with where it came from, is under **Details → Last night**.
+
+**"Not like your usual"** appears only when at least three of four signals (resting heart rate, HRV,
+skin temperature, breathing rate) are off in the rough direction on the same morning. It is meant to
+be rare. It names what is off, never an illness, and changes nothing. It and the chart come from the
+Mac only, so the Apple Health backup shows neither.
 
 If the Mac cannot be reached, or WHOOP has not scored the night yet, the app shows what the WHOOP
 app wrote to Apple Health instead (resting heart rate, breathing rate, blood oxygen, time asleep),

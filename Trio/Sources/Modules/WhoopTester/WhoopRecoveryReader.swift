@@ -41,7 +41,8 @@ class WhoopRecoveryReader {
     /// Asks the Mac for the latest night WHOOP knows about. A nil address means it was never set up.
     func askMac(_ url: URL?) async -> WhoopMacAnswer {
         guard let url else { return .notSetUp }
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        // Longer than the Mac gives WHOOP (25 s), so a slow WHOOP is not reported as an unreachable Mac.
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         guard let (data, response) = try? await URLSession.shared.data(for: request) else { return .unreachable }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let night = try? WhoopAPIV2.decoder().decode(WhoopMacRecovery.self, from: data)

@@ -40,6 +40,13 @@ struct WhoopGymTarget {
         var isEarlyGym: Bool {
             isWhoopGym && Int(end.timeIntervalSince(start) / 60) == Int(truncating: WhoopPreGym.minutes as NSNumber)
         }
+
+        /// Whether this is the cut for that workout, and not a Gym target under the same name. Only
+        /// a cut starts after its workout and ends `fadeHours` after it.
+        func isCut(after workoutEnd: Date) -> Bool {
+            isWhoopGym && !isEarlyGym && start >= workoutEnd
+                && abs(end.timeIntervalSince(workoutEnd) - WhoopInsulinScale.fadeHours * 3600) < 300
+        }
     }
 
     let resolver: Resolver
@@ -99,8 +106,15 @@ struct WhoopGymTarget {
         }
     }
 
-    func start(minutes: Decimal = Self.minutes, target: Decimal = Self.target, authorized: () -> Bool) async throws {
-        if let other = try await running() { throw Failure.otherTargetRunning(other.name) }
+    /// `old` is our own target to replace. Starting the new one ends it in the same transaction, so
+    /// there is no moment without a cut, and a start that fails leaves it running.
+    func start(
+        minutes: Decimal = Self.minutes,
+        target: Decimal = Self.target,
+        replacing old: Running? = nil,
+        authorized: () -> Bool
+    ) async throws {
+        if let other = try await running(), other != old { throw Failure.otherTargetRunning(other.name) }
         guard authorized() else { throw Failure.locked }
         let row = try await resolver.resolve(TempTargetsStorage.self)!.storeTempTarget(tempTarget: TempTarget(
             name: Self.name,
@@ -211,6 +225,8 @@ final class WhoopService: NSObject, ObservableObject {
     @Published private(set) var isStale = true
     /// The insulin percentage in use right now, and the workout it follows.
     @Published private(set) var scale: WhoopInsulinScale?
+    /// The window a target-route cut left for the learner. Never read by a dosing path.
+    @Published private(set) var observations: [WhoopObservation] = []
     @Published private(set) var recovery: WhoopRecovery?
     /// What the Mac mini said the last time it was asked. Nil until then.
     @Published private(set) var macAnswer: WhoopMacAnswer?
@@ -261,6 +277,7 @@ final class WhoopService: NSObject, ObservableObject {
         static let lastValidReadingAt = "whoop.lastValidReadingAt"
         static let lastReconnectResult = "whoop.lastReconnectResult"
         static let recovery = "whoop.recovery"
+        static let takenBack = "whoop.takenBack"
         static let recoveryReadDay = "whoop.recoveryReadDay"
         static let macAddress = "whoop.macAddress"
     }
@@ -276,6 +293,7 @@ final class WhoopService: NSObject, ObservableObject {
     private let resolver: Resolver
     private let gym: WhoopGymTarget
     private let defaults: UserDefaults
+    private let contextProvider: () -> NSManagedObjectContext
     private let recoveryReader: WhoopRecoveryReader
     /// Guards against asking again on every refresh. The WHOOP screen refreshes every
     /// five seconds, and a morning with nothing synced yet has nothing to mark as done.
@@ -317,8 +335,10 @@ final class WhoopService: NSObject, ObservableObject {
         resolver: Resolver,
         defaults: UserDefaults = .standard,
         gym: WhoopGymTarget? = nil,
-        recoveryReader: WhoopRecoveryReader = WhoopRecoveryReader()
+        recoveryReader: WhoopRecoveryReader = WhoopRecoveryReader(),
+        contextProvider: @escaping () -> NSManagedObjectContext = { CoreDataStack.shared.newTaskContext() }
     ) {
+        self.contextProvider = contextProvider
         self.resolver = resolver
         self.defaults = defaults
         self.recoveryReader = recoveryReader
@@ -339,6 +359,8 @@ final class WhoopService: NSObject, ObservableObject {
             .flatMap { try? JSONDecoder().decode(WhoopDeliveryAuditLog.self, from: $0) } ?? WhoopDeliveryAuditLog()
         scale = defaults.data(forKey: WhoopInsulinScale.key)
             .flatMap { try? JSONDecoder().decode(WhoopInsulinScale.self, from: $0) }
+        observations = defaults.data(forKey: WhoopObservation.key)
+            .flatMap { try? JSONDecoder().decode([WhoopObservation].self, from: $0) } ?? []
         recovery = defaults.data(forKey: Key.recovery)
             .flatMap { try? JSONDecoder().decode(WhoopRecovery.self, from: $0) }
         loadToday = defaults.string(forKey: Key.loadDay) == Self.day() ? defaults.integer(forKey: Key.load) : 0
@@ -362,10 +384,13 @@ final class WhoopService: NSObject, ObservableObject {
         WhoopRecovery.staleReason(for: recovery, now: Date())
     }
 
-    /// Why WHOOP's own numbers are not on screen, or nil when they are.
+    /// Why WHOOP's own numbers are not on screen or could not be asked for again, or nil when all is well.
     var macNote: String? {
         let now = Date()
-        if recovery?.source == .whoop, recovery?.isFresh(now: now) == true { return nil }
+        if recovery?.source == .whoop, recovery?.isFresh(now: now) == true {
+            // The score stays, but a failed "Ask again" must not look like it was just checked.
+            guard macAnswer == .unreachable || macAnswer == .failed else { return nil }
+        }
         return macAnswer?.note(now: now)
     }
 
@@ -375,6 +400,8 @@ final class WhoopService: NSObject, ObservableObject {
         guard typed.isEmpty || WhoopMacAnswer.url(from: typed) != nil else { return false }
         macAddress = typed
         defaults.set(typed, forKey: Key.macAddress)
+        // Today may already be marked done without the Mac. A new address is worth asking again for.
+        defaults.removeObject(forKey: Key.recoveryReadDay)
         return true
     }
 
@@ -577,6 +604,26 @@ final class WhoopService: NSObject, ObservableObject {
         if scale == nil { defaults.removeObject(forKey: WhoopInsulinScale.confirmedKey) }
     }
 
+    private func save(_ observations: [WhoopObservation]) {
+        self.observations = observations.sorted { $0.workoutEnd < $1.workoutEnd }
+        defaults.set(try? JSONEncoder().encode(self.observations), forKey: WhoopObservation.key)
+    }
+
+    /// Queues a finished workout to be learned from. A second one soon after must not replace the first.
+    private func observe(_ workoutEnd: Date) {
+        save(observations.filter { $0.workoutEnd != workoutEnd } + [WhoopObservation(workoutEnd: workoutEnd)])
+    }
+
+    private var due: WhoopDue? {
+        guard insulinLock == nil else { return nil }
+        return WhoopDue.pick(scale: scale, observation: observations.first, now: Date())
+    }
+
+    /// Why a finished workout has not been learned from yet, or nil when none is waiting.
+    var learningNote: String? {
+        due == nil ? nil : "Waiting for the rest of a workout's glucose before learning from it."
+    }
+
     /// Tells the algorithm the cut is still allowed. Without this it falls back to 100 within 11 minutes.
     /// While Trio is still starting nothing is confirmed, and nothing is thrown away either.
     private func confirmSafety() {
@@ -588,7 +635,7 @@ final class WhoopService: NSObject, ObservableObject {
             return
         }
         if let lock = insulinLock {
-            save(nil)
+            save(nil as WhoopInsulinScale?)
             note = lock
         } else {
             defaults.set(Date(), forKey: WhoopInsulinScale.confirmedKey)
@@ -628,6 +675,28 @@ final class WhoopService: NSObject, ObservableObject {
         var copy = sessionLedger
         copy.applyCorrection(localID: localID, label: label, at: date)
         save(copy)
+        guard let end = copy.sessions.first(where: { $0.localID == localID })?.detectedEnd else { return }
+        let isThisOne = { (other: Date) in abs(other.timeIntervalSince(end)) < 1 }
+        let isWaiting = (observations.map(\.workoutEnd) + [scale?.workoutEnd].compactMap { $0 }).contains(where: isThisOne)
+        if label == .dismissed {
+            var learned = learner
+            learned.forget(workoutEnding: end)
+            let wasLearned = learned != learner
+            if wasLearned { save(learned) }
+            if wasLearned || isWaiting { takenBack = takenBack.filter { !isThisOne($0) } + [end] }
+        } else if takenBack.contains(where: isThisOne) {
+            // Dismissed by mistake, so learn from it after all. Only a workout that dismissing took
+            // away comes back: one still going, or answered Neither, has no true end to score.
+            // shortcut: the learner takes workouts in order, so one older than its newest lesson stays forgotten.
+            takenBack.removeAll(where: isThisOne)
+            if adjustmentsEnabled, !isWaiting { observe(end) }
+        }
+    }
+
+    /// Ends of workouts that dismissing took away from the learner, so a mistaken tap can be undone.
+    private var takenBack: [Date] {
+        get { defaults.array(forKey: Key.takenBack) as? [Date] ?? [] }
+        set { defaults.set(Array(newValue.suffix(20)), forKey: Key.takenBack) }
     }
 
     /// Resolves an ambiguous local session by binding it to a selected WHOOP workout ID.
@@ -660,18 +729,32 @@ final class WhoopService: NSObject, ObservableObject {
             note = "WHOOP is off, so this workout changed no insulin."
             return
         }
-        guard insulinLock == nil else { return }
+        // Say so, as the two neighbouring branches do. A workout that changed no insulin because
+        // the pump or the upload setting moved used to leave no trace the user could see.
+        if let insulinLock {
+            note = insulinLock
+            recordDelivery(WhoopDeliveryReceipt(action: "cut", stage: .blocked, detail: insulinLock))
+            return
+        }
         // What the session was, and whether it follows another, decides how much of the learned cut
         // applies. His own replay found isolated walks carried no extra risk, so they get none.
         let label = localID
             .flatMap { id in sessionLedger.sessions.first { $0.localID == id }?.resolvedLabel }
             ?? detectedLabel ?? .unknown
         let priorEnds = sessionLedger.sessions
-            .filter { $0.localID != localID }
+            .filter { $0.localID != localID && !$0.isDismissed }
             .compactMap(\.effectiveEnd)
         let isRepeat = WhoopCutPolicy.isRepeatInCluster(endingAt: end, priorEnds: priorEnds)
         let cut = WhoopCutPolicy.cut(from: learner.cut, label: label, isRepeatInCluster: isRepeat)
-        guard cut > 0 else { return }
+        guard cut > 0 else {
+            // A learned cut of zero zeroes every session type, so without this the guard would
+            // fire on every future workout, nothing would ever be scored again and the cut could
+            // never climb back. Recording the window costs no insulin and reopens that door.
+            // A session whose own *kind* earns nothing is left alone: which kinds are worth
+            // scoring is a modelling question this does not try to answer.
+            if learner.cut == 0, WhoopCutPolicy.share(label: label, isRepeatInCluster: isRepeat) > 0 { observe(end) }
+            return
+        }
         let reason = WhoopCutPolicy.reason(label: label, isRepeatInCluster: isRepeat, cut: cut)
         // insulinLock passing above already established the simulated pump and uploads being off.
         switch WhoopCutRoute.route(
@@ -681,10 +764,17 @@ final class WhoopService: NSObject, ObservableObject {
             preferences: resolver.resolve(SettingsManager.self)?.preferences
         ) {
         case let .percentage(percent):
+            // Only one cut runs at a time, but the workout it replaces is still worth learning from.
+            if let scale { observe(scale.workoutEnd) }
             save(WhoopInsulinScale(percent: WhoopInsulinScale.highest - percent, workoutEnd: end, reason: reason))
         case let .target(target, delivers):
-            startCutTarget(target: target, delivers: delivers, reason: reason)
+            observe(end)
+            startCutTarget(target: target, delivers: delivers, reason: reason, workoutEnd: end)
         case let .blocked(why):
+            // Nothing was delivered, but the workout is still worth learning from. Without this a
+            // cut learned down to a few percent is too small to send as a target, so it would
+            // teach nothing and stay there for good.
+            observe(end)
             note = why
             recordDelivery(WhoopDeliveryReceipt(action: "cut", stage: .blocked, detail: why))
         }
@@ -692,25 +782,44 @@ final class WhoopService: NSObject, ObservableObject {
 
     /// Delivers the cut as a temp target, for the modes where a percentage would raise insulin.
     ///
-    /// Learning still rides on the percentage path: `learnIfDue` watches a saved `WhoopInsulinScale`
-    /// and there is none here, so a cut delivered this way teaches the learner nothing yet. Phase 3
-    /// collects its evidence on Sigmoid, where the percentage is used, so this does not hold that
-    /// up, but it does mean the Logarithmic route cannot improve itself until learning is extended.
+    /// The window is recorded here, before delivery, rather than when the target is enacted. The
+    /// record is what the learner scores, and losing it to a kill between routing and the async
+    /// enactment is the exact silence this exists to end. It is also what the percentage route
+    /// does, so a lesson arrives on the same terms either way. A workout whose target was refused
+    /// at enactment is still worth scoring: the estimator asks how much of the insulin that
+    /// actually acted was too much, which is a fair question whether or not a cut ran.
     ///
-    /// shortcut: a temp target is one flat value, so this delivers the full cut for all of
-    /// `fadeHours` and then stops, rather than the hold-then-fade shape the percentage route
+    /// shortcut: a temp target is one flat value, so this delivers the full cut until `fadeHours`
+    /// after the workout and then stops, rather than the hold-then-fade shape the percentage route
     /// follows. It ends at the same moment and never cuts deeper than the learned amount, but it
     /// holds the cut longer than the approved curve does and returns to normal in one step.
     /// Upgrade when the Logarithmic route carries real evidence, by splitting it into a full-cut
     /// target for `holdHours` and a smaller one for the remainder; two targets on a dosing path
     /// need their own cancel-and-replace guards, which is why it is not done on a guess.
-    private func startCutTarget(target: Decimal, delivers: Double, reason: String) {
+    private func startCutTarget(target: Decimal, delivers: Double, reason: String, workoutEnd: Date) {
         let mgdl = Double(truncating: target as NSNumber)
+        // Counted from the workout, not from now: the app can notice an ended workout hours late,
+        // and by then the percentage route would already be back to normal.
+        var minutes = Int(workoutEnd.addingTimeInterval(WhoopInsulinScale.fadeHours * 3600).timeIntervalSinceNow / 60)
+        // That exact length is how the early gym target is told apart, so a cut never uses it.
+        if Decimal(minutes) == WhoopPreGym.minutes { minutes -= 1 }
+        guard minutes > 0 else {
+            let why = "This workout ended more than \(Int(WhoopInsulinScale.fadeHours)) hours ago, so it gets no cut."
+            note = why
+            recordDelivery(WhoopDeliveryReceipt(action: "cut_target", stage: .blocked, targetMGDL: mgdl, detail: why))
+            return
+        }
         let detail = "\(reason) Target \(target.formatted()) mg/dL, about \(Int(delivers.rounded()))% less insulin."
         recordDelivery(WhoopDeliveryReceipt(action: "cut_target", stage: .requested, targetMGDL: mgdl, detail: detail))
         Task { @MainActor in
             do {
-                guard try await self.gym.running() == nil else {
+                let running = try await self.gym.running()
+                // A cut from an earlier workout gives way to this one, as it does on the percentage
+                // route. Any other target was asked for, so it stays.
+                let replaceable = running == nil || self.observations.contains {
+                    $0.workoutEnd < workoutEnd && running?.isCut(after: $0.workoutEnd) == true
+                }
+                guard replaceable else {
                     self.note = "A temp target was already running, so the WHOOP cut was not applied."
                     self.recordDelivery(WhoopDeliveryReceipt(
                         action: "cut_target", stage: .blocked, targetMGDL: mgdl,
@@ -719,8 +828,9 @@ final class WhoopService: NSObject, ObservableObject {
                     return
                 }
                 try await self.gym.start(
-                    minutes: Decimal(WhoopInsulinScale.fadeHours * 60),
-                    target: target
+                    minutes: Decimal(minutes),
+                    target: target,
+                    replacing: running
                 ) { self.insulinLock == nil }
                 self.recordDelivery(WhoopDeliveryReceipt(
                     action: "cut_target", stage: .enacted, targetMGDL: mgdl, detail: detail
@@ -738,72 +848,110 @@ final class WhoopService: NSObject, ObservableObject {
     private var pendingSessionLabel: WhoopActivityLabel?
 
     /// Once a cut has run its course, looks at what glucose did and moves the cut one step.
-    private func learnIfDue() async throws {
-        guard let scale, Date() >= scale.end, insulinLock == nil else { return }
-        let readings = try await glucose(from: scale.workoutEnd, to: scale.end)
-        guard self.scale == scale, insulinLock == nil else { return }
-        save(nil)
-        guard let values = WhoopWindow.values(readings, since: scale.workoutEnd),
-              let lowest = values.min(), let highest = values.max()
-        else {
+    ///
+    /// Both delivery routes feed this. The percentage route is scored from its saved
+    /// `WhoopInsulinScale`; the target route, which is the one logarithmic dynamic ISF takes,
+    /// is scored from the `WhoopObservation` it leaves instead. Until that record existed this
+    /// method returned at its first guard on every logarithmic workout and nothing was ever
+    /// learned.
+    @MainActor private func learnIfDue() async throws {
+        guard let due else { return }
+        let readings = try await glucose(from: due.workoutEnd, to: due.end)
+        // No schedule means its file cannot be read yet, as just after a restart. Trio cannot loop either.
+        guard let dosed = try await insulin(from: due.workoutEnd, to: due.end) else { return }
+        // Re-read after the await: the record may have been consumed or cleared meanwhile.
+        guard self.due == due else { return }
+        // Dismissing a session means it was never a workout, so it teaches nothing.
+        guard sessionLedger.sessions.detected(endingAt: due.workoutEnd)?.isDismissed != true else {
+            return finish(due)
+        }
+        // Glucose can still be arriving when the window closes, so an incomplete one is kept for
+        // a while rather than discarded on the spot, as it used to be. Missed loops never arrive,
+        // so a window with a hole in those is dropped now and does not hold up a newer workout.
+        let covered = WhoopWindow.values(readings, since: due.workoutEnd) != nil
+        let looped = WhoopWindow.isCovered(byLoops: dosed.loops, from: due.workoutEnd, to: due.end)
+        guard covered || !looped || !due.isWorthRetrying(at: Date()) else { return }
+        finish(due)
+        guard covered || !looped else {
             note = "Skipped learning because glucose coverage was incomplete."
             return
         }
-        let dosed = try await insulin(from: scale.workoutEnd, to: scale.end)
         // Evan's insulin is Lyumjev, which peaks far earlier than Trio's 75-minute default, so the
         // estimate has to use his own peak or it credits every dose with less action than it had.
         let peak = resolver.resolve(SettingsManager.self)
             .map { Double(truncating: $0.preferences.insulinPeakTime as NSNumber) }
-        guard let needed = WhoopLearner.neededCut(
-            glucose: readings.map { (date: $0.0, value: $0.1) },
-            doses: dosed.doses,
-            sensitivity: dosed.sensitivity,
-            curve: peak.map { WhoopInsulinCurve(peak: $0) } ?? .standard
-        ) else {
+        guard looped,
+              let needed = WhoopLearner.neededCut(
+                  glucose: readings.map { (date: $0.0, value: $0.1) },
+                  doses: dosed.doses,
+                  sensitivity: dosed.sensitivity,
+                  curve: peak.map { WhoopInsulinCurve(peak: $0) } ?? .standard
+              )
+        else {
             note = "Skipped learning because the insulin record for those hours was incomplete."
             return
         }
-        _ = (lowest, highest)
         var copy = learner
-        copy.learn(from: scale.workoutEnd, needed: needed)
+        copy.learn(
+            from: due.workoutEnd,
+            needed: needed,
+            wentLow: readings.contains { $0.1 > 0 && $0.1 < WhoopLearner.floor }
+        )
         save(copy)
     }
 
-    /// Glucose Trio stored for this window. With Nightscout as the source, this is the user's real glucose.
-    /// The insulin Trio actually asked for in a window, and the sensitivity it used.
-    ///
-    /// Each loop's temp basal covers the five minutes until the next one, so the rate is turned
-    /// into units over that gap rather than assumed. Only insulin given inside the window counts,
-    /// because that is all a cut running in the window could have taken away.
-    private func insulin(from: Date, to: Date) async throws
-        -> (doses: [(date: Date, units: Double)], sensitivity: Double)
-    {
-        let context = CoreDataStack.shared.newTaskContext()
-        return try await context.perform {
-            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
-            request.predicate = NSPredicate(format: "timestamp >= %@ AND timestamp <= %@", from as NSDate, to as NSDate)
-            request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: true)]
-            let rows = try context.fetch(request)
-            var doses: [(date: Date, units: Double)] = []
-            var sensitivities: [Double] = []
-            for (index, row) in rows.enumerated() {
-                guard let date = row.timestamp else { continue }
-                let next = index + 1 < rows.count ? rows[index + 1].timestamp ?? to : to
-                let minutes = min(max(next.timeIntervalSince(date) / 60, 0), 30)
-                let rate = (row.rate ?? 0) as Decimal
-                let smb = (row.smbToDeliver ?? 0) as Decimal
-                let units = Double(truncating: rate as NSNumber) * minutes / 60
-                    + Double(truncating: smb as NSNumber)
-                if units > 0 { doses.append((date: date, units: units)) }
-                if let isf = row.insulinSensitivity, isf.doubleValue > 0 { sensitivities.append(isf.doubleValue) }
-            }
-            let sensitivity = sensitivities.isEmpty ? 0 : sensitivities.reduce(0, +) / Double(sensitivities.count)
-            return (doses, sensitivity)
+    /// Takes a workout off the waiting list, learned from or not.
+    private func finish(_ due: WhoopDue) {
+        switch due {
+        case .percentage: save(nil as WhoopInsulinScale?)
+        case let .target(observation): save(observations.filter { $0 != observation })
         }
     }
 
+    /// The insulin Trio actually asked for in a window, and the sensitivity it used. Nil when the
+    /// basal schedule cannot be read.
+    ///
+    /// Only insulin given inside the window counts, because that is all a cut running in the
+    /// window could have taken away.
+    private func insulin(from: Date, to: Date) async throws
+        -> (doses: [(date: Date, units: Double)], sensitivity: Double, loops: [Date])?
+    {
+        guard let schedule = resolver.resolve(FileStorage.self)?
+            .retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self), !schedule.isEmpty
+        else { return nil }
+        let context = contextProvider()
+        return try await context.perform {
+            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
+            // Two hours early, the longest a temp basal runs, to see what was running at the start.
+            request.predicate = NSPredicate(
+                format: "timestamp >= %@ AND timestamp <= %@",
+                from.addingTimeInterval(-2 * 3600) as NSDate, to as NSDate
+            )
+            request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: true)]
+            let rows = try context.fetch(request)
+            let orders = rows.compactMap { row in
+                row.timestamp.map {
+                    WhoopWindow.BasalOrder(date: $0, rate: row.rate?.doubleValue, minutes: row.duration?.doubleValue)
+                }
+            }
+            var doses = WhoopWindow.basal(orders, from: from, to: to) { date in
+                (try? Basal.basalLookup(schedule, now: date)).map { Double(truncating: $0 as NSNumber) } ?? 0
+            }
+            var sensitivities: [Double] = []
+            for row in rows {
+                guard let date = row.timestamp, date >= from else { continue }
+                if let smb = row.smbToDeliver?.doubleValue, smb > 0 { doses.append((date: date, units: smb)) }
+                if let isf = row.insulinSensitivity, isf.doubleValue > 0 { sensitivities.append(isf.doubleValue) }
+            }
+            let sensitivity = sensitivities.isEmpty ? 0 : sensitivities.reduce(0, +) / Double(sensitivities.count)
+            // A suspended or empty pump refuses every order, and a loop it refused proves nothing was given.
+            return (doses, sensitivity, rows.filter(\.enacted).compactMap(\.timestamp))
+        }
+    }
+
+    /// Glucose Trio stored for this window. With Nightscout as the source, this is the user's real glucose.
     private func glucose(from: Date, to: Date) async throws -> [(Date, Double)] {
-        let context = CoreDataStack.shared.newTaskContext()
+        let context = contextProvider()
         return try await context.perform {
             let request = GlucoseStored.fetchRequest() as NSFetchRequest<GlucoseStored>
             request.predicate = NSPredicate(format: "date >= %@ AND date <= %@", from as NSDate, to as NSDate)
@@ -1027,7 +1175,10 @@ final class WhoopService: NSObject, ObservableObject {
                     : "WHOOP was switched off. Insulin is back to normal."
             ))
             guard !newValue else { return }
-            save(nil)
+            save(nil as WhoopInsulinScale?)
+            // The switch already discarded the percentage route's pending lesson; discard the
+            // target route's too, so turning WHOOP off does not leave a window still to be scored.
+            save([])
             note = "WHOOP is off. Insulin is back to normal."
             Task { @MainActor in
                 if (try? await self.gym.running())?.isWhoopGym == true {

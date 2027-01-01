@@ -31,6 +31,10 @@ struct WhoopRecovery: Codable, Equatable {
     var usual: Usual?
     /// Where the numbers came from. Nil in a reading saved before the Mac was a source.
     var source: Source?
+    /// Up to seven nights, oldest first, ending with this one. Only the Mac has it.
+    var recent: [WhoopMacRecovery.Night]?
+    /// The signals the Mac found off together, by its own names for them. Usually empty.
+    var unlikeUsual: [String]?
 
     enum Source: String, Codable { case whoop, appleHealth }
 
@@ -94,6 +98,44 @@ struct WhoopRecovery: Codable, Equatable {
         return String(format: "%.\(digits)f", abs(difference)) + (difference < 0 ? " below usual" : " above usual")
     }
 
+    // MARK: The morning card
+
+    /// How far the score has to be from usual, in points, to be worth calling different.
+    static let usualBand = 10.0
+
+    /// How the score compares, in plain words, or nil without a score.
+    var summary: String? {
+        guard let recoveryScore else { return nil }
+        guard let usual = usual?.recoveryScore else { return "Not enough nights yet to know your usual." }
+        if abs(recoveryScore - usual) < Self.usualBand { return "About your usual." }
+        return recoveryScore < usual ? "Lower than your usual." : "Higher than your usual."
+    }
+
+    /// The supporting numbers on one line, leaving out any that are missing. Nil when all are.
+    var atAGlance: String? {
+        let parts = [
+            hrvMS.map { "HRV \(Int($0.rounded()))" },
+            restingHeartRate.map { "Resting HR \(Int($0.rounded()))" },
+            sleepHours.map { String(format: "Slept %.1f h", $0) }
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// What is off this morning, when several signals are off together, or nil. For information
+    /// only: it names no illness and changes no insulin.
+    var unusualNote: String? {
+        let words = [
+            "restingHeartRate": "resting heart rate is up",
+            "hrvMs": "HRV is down",
+            "skinTempC": "skin temperature is up",
+            "respiratoryRate": "breathing is faster"
+        ]
+        let off = (unlikeUsual ?? []).compactMap { words[$0] }
+        guard !off.isEmpty else { return nil }
+        return "Not like your usual: \(off.joined(separator: ", ")). "
+            + "A hard day, poor sleep, alcohol or getting sick can all do this."
+    }
+
     // MARK: Main sleep
 
     /// Longest gap between asleep spans that still counts as one night.
@@ -147,13 +189,11 @@ struct WhoopRecovery: Codable, Equatable {
     /// a fault. After the deadline it is a miss, and the app says so.
     static func staleReason(for recovery: WhoopRecovery?, now: Date, calendar: Calendar = .current) -> String? {
         let pastDeadline = calendar.component(.hour, from: now) >= deadlineHour
-        guard let recovery else {
+        // Yesterday's reading is still saved each morning, and means only that today's is not in yet.
+        guard let recovery, recovery.isFresh(now: now, calendar: calendar) else {
             return pastDeadline
-                ? "No recovery from last night. Check that WHOOP has finished syncing to Apple Health."
+                ? "No recovery from last night yet."
                 : "Last night's recovery has not been read yet."
-        }
-        guard recovery.isFresh(now: now, calendar: calendar) else {
-            return "Last night's recovery is out of date, so it is being ignored."
         }
         guard recovery.checked.hasAnyValue else {
             return "Last night's recovery came back with nothing usable in it."
@@ -210,10 +250,18 @@ struct WhoopMacRecovery: Decodable, Equatable {
         let sleepHours: Double?
     }
 
+    struct Night: Codable, Equatable {
+        let night: Date
+        let recoveryScore: Double?
+    }
+
     let night: Date
     let scoreState: String
     let values: Values
     let normal: Values
+    // Optional, so a Mac running an older page still works.
+    var recent: [Night]?
+    var unlikeUsual: [String]?
 }
 
 /// What happened when the Mac was asked for last night.
@@ -258,7 +306,9 @@ enum WhoopMacAnswer: Equatable {
                 hrvMS: mac.normal.hrvMs,
                 skinTempCelsius: mac.normal.skinTempC
             ),
-            source: .whoop
+            source: .whoop,
+            recent: mac.recent,
+            unlikeUsual: mac.unlikeUsual
         ).checked
         return reading.isFresh(now: now, calendar: calendar) && reading.hasAnyValue ? reading : nil
     }
@@ -278,7 +328,7 @@ enum WhoopMacAnswer: Equatable {
     func note(now: Date, calendar: Calendar = .current) -> String? {
         switch self {
         case .notSetUp:
-            return "Add your Mac mini's address to see your WHOOP Recovery score and HRV."
+            return "Add your Mac mini's address in Details to see your WHOOP Recovery score and HRV."
         case .unreachable:
             return "Could not reach the Mac mini. Check that Tailscale is on."
         case .failed:
