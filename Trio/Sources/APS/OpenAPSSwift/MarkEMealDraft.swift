@@ -455,18 +455,3 @@ enum MarkELabelTextParser {
         }
     }
 }
-
-/// How Home asks the Treatments screen to open the food scanner straight away.
-///
-/// Home does not own carb entry and should not: the scanner is bound to the Treatments state that
-/// saves the meal. So the shortcut is navigation only, and this is the note it leaves behind.
-enum FoodScanShortcut {
-    static let key = "foodscan.requestedAt"
-    /// A request older than this is stale, so a cancelled tap cannot open the camera later.
-    static let within: TimeInterval = 10
-
-    /// Whether a request made at this moment should still be honoured now.
-    static func isFresh(requestedAt: TimeInterval, now: Date) -> Bool {
-        requestedAt > 0 && now.timeIntervalSince1970 - requestedAt < within
-    }
-}

@@ -288,21 +288,3 @@ import Testing
         #expect(MarkENutrients.parseGrams("-3") == nil)
     }
 }
-
-@Suite("Opening the scanner from Home") struct FoodScanShortcutTests {
-    @Test("A request is honoured straight away and then forgotten") func freshRequest() {
-        let now = Date()
-        #expect(FoodScanShortcut.isFresh(requestedAt: now.timeIntervalSince1970, now: now))
-        #expect(FoodScanShortcut.isFresh(requestedAt: now.timeIntervalSince1970, now: now + 9))
-        // A tap that was cancelled must not open the camera minutes later.
-        #expect(!FoodScanShortcut.isFresh(requestedAt: now.timeIntervalSince1970, now: now + 11))
-        #expect(!FoodScanShortcut.isFresh(requestedAt: now.timeIntervalSince1970, now: now + 3600))
-    }
-
-    @Test("No request at all never opens the scanner") func noRequest() {
-        let now = Date()
-        #expect(!FoodScanShortcut.isFresh(requestedAt: 0, now: now))
-        // A clock that has moved backwards must not count as a pending request either.
-        #expect(!FoodScanShortcut.isFresh(requestedAt: -1, now: now))
-    }
-}
