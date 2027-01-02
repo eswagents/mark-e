@@ -451,7 +451,7 @@ struct WhoopTesterView: View {
         return Section(
             header: Text("Learning"),
             footer: Text(
-                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. All workouts share this one cut. Lifting and back-to-back sessions get all of it and other workouts get half. A walk on its own gets none and teaches nothing. Dismissed sessions teach nothing either. Swipe a change away to undo it."
+                "After each workout the app works out how much less insulin would have held you at 80, and sets the cut to what your last \(WhoopLearner.remembered) workouts needed. Between 0 and \(WhoopLearner.maxCut)%. It never adds insulin. All workouts share this one cut. A back-to-back session within \(Int(WhoopCutPolicy.clusterWindow / 3600)) hours gets all of it, and a workout on its own gets half. A walk on its own gets none and teaches nothing. Dismissed sessions teach nothing either. Swipe a change away to undo it."
             )
         ) {
             LabeledContent("Cut after a workout", value: "\(service.learner.cut)%")

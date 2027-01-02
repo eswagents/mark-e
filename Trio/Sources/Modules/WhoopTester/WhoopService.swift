@@ -619,9 +619,17 @@ final class WhoopService: NSObject, ObservableObject {
         return WhoopDue.pick(scale: scale, observation: observations.first, now: Date())
     }
 
+    /// Whether the loop acts on the pump at all. Nothing is enacted with automation off, and only an
+    /// enacted loop records the insulin a window needs, so an open loop can never learn.
+    /// Settings that cannot be read yet are not reported as open; that is Trio still starting.
+    private var loopEnacts: Bool {
+        resolver.resolve(SettingsManager.self)?.settings.dosingMode.automation != .off
+    }
+
     /// Why a finished workout has not been learned from yet, or nil when none is waiting.
     var learningNote: String? {
-        due == nil ? nil : "Waiting for the rest of a workout's glucose before learning from it."
+        if let paused = WhoopLearner.pausedReason(loopEnacts: loopEnacts) { return paused }
+        return due == nil ? nil : "Waiting for the rest of a workout's glucose before learning from it."
     }
 
     /// Tells the algorithm the cut is still allowed. Without this it falls back to 100 within 11 minutes.

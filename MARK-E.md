@@ -36,10 +36,16 @@ sessions clustered together, not from every session:
 
 | Session | Cut |
 |---|---|
-| Lifting | the full learned cut |
 | A second session within 6 hours, of any kind (one dismissed as not a workout does not count as the first) | the full learned cut |
+| Lifting on its own | half |
 | A walk on its own | none; isolated walks showed no extra risk |
 | Cardio, or anything unlabelled | half, and the screen says it is untested |
+
+Re-running that replay with a matched baseline taken only from the six hours *before* each window,
+split at the point where his daily insulin total rose, sharpened this. In the later, higher-insulin
+period a session with nothing else near it barely raised the chance of going low at all, while
+back-to-back sessions still doubled the severe lows in both periods. So clustering is what earns the
+whole cut, and a lone session is halved whatever kind it was.
 
 **Both dynamic ISF formulas work, and both teach it.** Sigmoid gets the cut as a percentage and
 Logarithmic gets it as a temp target, because that is the form each one can deliver. WHOOP never
@@ -56,8 +62,9 @@ the last rate set until it runs out, then from the basal schedule. Loops the pum
 count as records, so a suspended or empty pump teaches nothing. Neither does Open Loop, where
 nothing is delivered: learning needs Closed Loop on the Pump Simulator.
 
-**Details → Learning** shows the cut, how many workouts it came from, each kind of workout and how
-many went under 80, and how sure it is. "Still learning" gives the range the very next workout could
+**Details → Learning** says so plainly when the loop is open, rather than leaving it to a note six
+hours later about an incomplete insulin record. It also shows the cut, how many workouts it came
+from, each kind of workout and how many went under 80, and how sure it is. "Still learning" gives the range the very next workout could
 move the cut to. "Settled" needs at least ten workouts and a next step of three points or less.
 
 ## The gates and caps

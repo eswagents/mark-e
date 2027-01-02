@@ -835,11 +835,26 @@ import Testing
 
     private func learningService() throws -> WhoopService {
         let stack = coreDataStack
+        // These tests store loops the pump acted on, which only a closed loop produces. Left open,
+        // the service would rightly report that learning is paused.
+        try #require(resolver.resolve(SettingsManager.self)).settings.dosingMode = .closed
         let service = WhoopService(
             resolver: resolver, defaults: defaults, gym: gym, contextProvider: { stack.newTaskContext() }
         )
         try #require(service.insulinLock == nil)
         return service
+    }
+
+    @Test("An open loop is given as the reason learning is paused") func testOpenLoopPausesLearning() throws {
+        let settings = try #require(resolver.resolve(SettingsManager.self))
+        settings.settings.dosingMode = .open
+        let service = WhoopService(resolver: resolver, defaults: defaults, gym: gym)
+        #expect(service.learningNote == WhoopLearner.pausedReason(loopEnacts: false))
+        // The constrained modes do enact, so they are not paused.
+        for mode in [DosingMode.closed, .lowGlucoseSuspend, .basalTesting] {
+            settings.settings.dosingMode = mode
+            #expect(service.learningNote == nil)
+        }
     }
 
     @Test("A finished Logarithmic workout is learned from once, however often the rate was repeated", arguments: [

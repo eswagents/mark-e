@@ -161,13 +161,22 @@ enum WhoopAnswer: String, CaseIterable, Identifiable {
 /// rather than from every session. Taken on their own, walks showed +7.4 points with a confidence
 /// interval straddling zero, strength showed +21.1 and barely cleared it, and the export held no
 /// running or cycling at all. So a blanket cut after every session is not supported by his data:
-/// lifting and repeat sessions earn the whole learned cut, isolated walks earn none, and anything
-/// unmeasured earns a reduced cut that the screen must label as untested.
+/// repeat sessions earn the whole learned cut, isolated walks earn none, and anything unmeasured
+/// earns a reduced cut that the screen must label as untested.
+///
+/// Re-running that replay on 2027-01-01 against a symmetric prior-six-hours baseline, split at the
+/// change in his daily insulin total, narrowed it further: in the later, higher-insulin regime a
+/// session with nothing else near it added almost nothing to the chance of going low, while
+/// clustered sessions still doubled the severe lows in both regimes. So clustering is what earns
+/// the whole cut, and a session on its own is halved whatever it was.
 enum WhoopCutPolicy {
     /// Sessions ending this close together count as one cluster.
     static let clusterWindow: TimeInterval = 6 * 3600
     /// Cardio and unlabelled sessions get this share, because nothing in his history measured them.
     static let unvalidatedShare = 0.5
+    /// A measured session with no other inside `clusterWindow` gets this share, because on its own
+    /// it barely moved the chance of going low once his daily insulin total rose.
+    static let isolatedShare = 0.5
 
     static func isRepeatInCluster(endingAt end: Date, priorEnds: [Date]) -> Bool {
         priorEnds.contains { $0 < end && end.timeIntervalSince($0) <= clusterWindow }
@@ -177,7 +186,7 @@ enum WhoopCutPolicy {
     static func share(label: WhoopActivityLabel, isRepeatInCluster: Bool) -> Double {
         switch label {
         case .dismissed: return 0
-        case .lifting: return 1
+        case .lifting: return isRepeatInCluster ? 1 : isolatedShare
         // Clustering is where the evidence was strongest, so a repeat earns the cut whatever it was.
         case .walk: return isRepeatInCluster ? 1 : 0
         case .cardio,
@@ -221,6 +230,9 @@ enum WhoopCutPolicy {
         }
         if isUnvalidated(label: label) {
             return "Using half the usual cut, and treating this as untested: your WHOOP history had no sessions of this kind to learn from. \(fade)"
+        }
+        if share(label: label, isRepeatInCluster: isRepeatInCluster) < 1 {
+            return "A workout on its own, so half the usual cut. In your own history the clear risk of going low came from back-to-back sessions rather than from a single one. \(fade)"
         }
         return "After your workout. \(fade)"
     }
@@ -848,6 +860,19 @@ struct WhoopLearner: Codable, Equatable {
             at: 0
         )
         lessons = Array(lessons.prefix(50))
+    }
+
+    /// Why no workout can be learned from at all right now, or nil when one can.
+    ///
+    /// Only a loop the pump acted on records the insulin a window needs, and
+    /// `OrefDetermination.timestamp` is set by `reportEnacted`, which does not run while dosing
+    /// automation is off. So an open loop drops every workout six hours later saying the insulin
+    /// record was incomplete, which reads like a data fault rather than a setting. Saying it up
+    /// front is the difference between a learner that is paused and one that looks broken.
+    static func pausedReason(loopEnacts: Bool) -> String? {
+        loopEnacts ? nil
+            :
+            "Learning is paused while the loop is open: no insulin is enacted, so a workout cannot be scored. Closed Loop on the Pump Simulator starts it again."
     }
 
     /// The percentile of the remembered estimates that the cut follows.
