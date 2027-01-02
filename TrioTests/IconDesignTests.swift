@@ -15,4 +15,19 @@ import Testing
         #expect(IconDesign.west.icon(preferring: .liquidGlass) == .westGlass)
         #expect(IconDesign.west.icon(preferring: .dark) == .westGlass)
     }
+
+    @Test("West keeps its Liquid Glass default and offers four color schemes") func westColorSchemes() {
+        #expect(IconDesign.west.icons == [
+            .westGlass,
+            .westCarbonSilver,
+            .westMidnightIceBlue,
+            .westForestMint,
+            .westCreamGold
+        ])
+        #expect(IconDesign.west.icon(preferring: .liquidGlass) == .westGlass)
+        #expect(IconDesign.west.icon(preferring: .carbonSilver) == .westCarbonSilver)
+        #expect(IconDesign.west.icon(preferring: .midnightIceBlue) == .westMidnightIceBlue)
+        #expect(IconDesign.west.icon(preferring: .forestMint) == .westForestMint)
+        #expect(IconDesign.west.icon(preferring: .creamGold) == .westCreamGold)
+    }
 }

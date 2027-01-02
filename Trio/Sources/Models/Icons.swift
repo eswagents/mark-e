@@ -13,6 +13,10 @@ enum Icon_: String, CaseIterable, Identifiable {
     case catWithPod
     case catWithPodWhite = "catWithPodWhiteBG"
     case westGlass
+    case westCarbonSilver
+    case westMidnightIceBlue
+    case westForestMint
+    case westCreamGold
     var id: String { rawValue }
 
     var image: Image { Image("app_icon_images/\(rawValue)") }
@@ -29,7 +33,7 @@ enum Icon_: String, CaseIterable, Identifiable {
         case .catWithPod,
              .catWithPodWhite: .catWithPod
         case .wilford: .diabeetus
-        case .westGlass: .west
+        case .westGlass, .westCarbonSilver, .westMidnightIceBlue, .westForestMint, .westCreamGold: .west
         }
     }
 
@@ -41,8 +45,11 @@ enum Icon_: String, CaseIterable, Identifiable {
         case .trioBlack: .dark
         case .catWithPod,
              .trioColorBG: .color
-        case .liqglass,
-             .westGlass: .liquidGlass
+        case .liqglass, .westGlass: .liquidGlass
+        case .westCarbonSilver: .carbonSilver
+        case .westMidnightIceBlue: .midnightIceBlue
+        case .westForestMint: .forestMint
+        case .westCreamGold: .creamGold
         case .trioWhiteShadow: .shadow
         case .trioCircledNoBackground: .circle
         case .trio3D: .threeD
@@ -96,6 +103,10 @@ enum IconStyle: CaseIterable {
     case shadow
     case circle
     case threeD
+    case carbonSilver
+    case midnightIceBlue
+    case forestMint
+    case creamGold
 
     var name: String {
         switch self {
@@ -106,6 +117,10 @@ enum IconStyle: CaseIterable {
         case .shadow: String(localized: "Shadow", comment: "App icon style")
         case .circle: String(localized: "Circle", comment: "App icon style")
         case .threeD: String(localized: "3D", comment: "App icon style")
+        case .carbonSilver: String(localized: "Carbon / Silver", comment: "West app icon color scheme")
+        case .midnightIceBlue: String(localized: "Midnight / Ice Blue", comment: "West app icon color scheme")
+        case .forestMint: String(localized: "Forest / Mint", comment: "West app icon color scheme")
+        case .creamGold: String(localized: "Cream / Gold", comment: "West app icon color scheme")
         }
     }
 }

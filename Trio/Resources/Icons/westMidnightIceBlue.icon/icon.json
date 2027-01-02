@@ -1,0 +1,41 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.03529,0.07059,0.17255,1.00000",
+      "srgb:0.01176,0.02745,0.08627,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.46,
+        "y": 0.28
+      },
+      "stop": {
+        "x": 0.54,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "west-mark.svg",
+          "name": "west-mark"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.45
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
