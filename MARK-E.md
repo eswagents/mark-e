@@ -96,25 +96,34 @@ trigger was needed. Workouts come over Bluetooth instead, live.
 
 ## Meal photo estimates
 
-For food with no barcode, **Estimate Meal from Photo** on the meal screen opens the camera and turns
-the photo into editable carbs, fat and protein. It needs iOS 27 and a phone with Apple Intelligence.
+For food with no barcode, **Estimate Meal from Photo** on the meal screen opens the camera, takes an
+optional note, and turns the photo into editable carbs, fat and protein. It needs iOS 27 and a phone that
+can run Apple Intelligence.
 
-- **Free and private.** Apple's on-device model does the work. The photo is not saved or sent anywhere,
-  and the model is given no glucose, insulin or WHOOP data.
-- **Two steps.** The model names each food and judges its weight from the photo, then recalls nutrition
-  per 100 g for each name. The app does the multiplying.
+- **Gemini first, phone second.** With a free Gemini key, Google's `gemini-3.8-flash` names and weighs each
+  food. With no key, no connection or no free requests left, Apple's on-device model does it instead. The
+  screen says which one answered.
+- **What leaves the phone.** Google gets the photo, without its location or camera details, and the typed
+  note. On the free plan Google can use both to improve its products and people may see them. USDA gets food
+  names only. Neither is given glucose, insulin or WHOOP data.
+- **Nutrition from USDA.** Each food is looked up in FoodData Central. A match needs every word of the name
+  and numbers close to the AI's, otherwise the AI's own numbers are kept and marked as a guess.
+- **Keys.** The key button on the screen saves both in the phone's Keychain. Leave billing off on the Gemini
+  key so it cannot charge. The USDA key is free too. USDA's shared one stops after about 10 foods.
+- **Total carbs.** Fiber is included until "Subtract Fiber" is tapped, which shows the math.
+- **At most one question.** Gemini may offer sizes to tap, only when the answer could change a macro by 10 g.
+- **Same as last time.** Correcting a meal saves its numbers and food names on the phone, never the photo.
+  A similar meal later offers them as one tap.
 - **Always reviewed.** Nothing is added until "Add to Meal" is tapped, and it never starts a bolus.
-- **Unknown stays blank.** A macro unknown for one food is blank for the whole meal, never a low total.
-  More macros than food is refused.
-- **Details can be misread.** "Only one slice" usually works; "half a slice" may not. The screen shows what
-  the model counted, and adding is blocked until a typed detail has been used.
+- **Unknown stays blank.** A food with no weight, or a macro unknown for one food, leaves that total blank,
+  never low. More macros than food is refused.
 - **Pump Simulator only.** It is refused with any other pump, or none, and checked again when adding.
 
-**Accuracy is not established yet.** Portion size and nutrition recall can both be well off. It was
-merged to `dev` before its accuracy test, so treat every number as a guess until it passes 10 meals with
-known macros: carbs within 10 g or 20% on at least 8, never more than 20 g too high, and fat and protein
-each within 10 g or 30% on at least 7. `scripts/meal_photo_eval.swift`
-scores this on a Mac with the app's own prompt and rules.
+**Accuracy is not established yet.** Treat every number as a guess until it passes 10 meals with known
+macros: carbs within 10 g or 20% on at least 8, never more than 20 g too high, and fat and protein each
+within 10 g or 30% on at least 7. `scripts/meal_photo_eval.swift` scores this on a Mac with the app's own
+prompt and rules. The plate-versus-serving rule and the visual clues are ideas from
+[iAPS](https://github.com/Artificial-Pancreas/iAPS).
 
 ## How to turn it off
 

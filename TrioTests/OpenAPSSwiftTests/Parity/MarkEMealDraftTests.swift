@@ -249,22 +249,32 @@ import Testing
 }
 
 @Suite("Meal photo estimate rules") struct MarkEMealPhotoTests {
-    private func food(_ grams: Decimal, _ carbs: Decimal?, _ fat: Decimal?, _ protein: Decimal?) -> MarkEPhotoFood {
+    /// Macros are per 100 g.
+    private func food(_ grams: Decimal?, _ carbs: Decimal?, _ fat: Decimal?, _ protein: Decimal?) -> MarkEPhotoFood {
         MarkEPhotoFood(
             name: "food",
+            databaseName: "food",
             grams: grams,
-            nutrients: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein)
+            per100g: MarkENutrients(carbsGrams: carbs, fatGrams: fat, proteinGrams: protein)
         )
     }
 
     @Test("All three macros add up across the foods on the plate") func totals() {
-        let total = MarkEMealPhoto.total([food(200, 60, 20, 24), food(100, 5, 0, 1)])
+        let total = MarkEMealPhoto.total([food(200, 30, 10, 12), food(50, 10, 0, 2)])
         #expect(total == MarkENutrients(carbsGrams: 65, fatGrams: 20, proteinGrams: 25))
     }
 
     @Test("One food with an unknown macro leaves that total blank, never too low") func unknownStaysBlank() {
-        let total = MarkEMealPhoto.total([food(200, 60, 20, 24), food(100, 5, nil, 1)])
+        let total = MarkEMealPhoto.total([food(200, 30, 10, 12), food(50, 10, nil, 2)])
         #expect(total == MarkENutrients(carbsGrams: 65, fatGrams: nil, proteinGrams: 25))
+    }
+
+    @Test("A food with no weight leaves the meal blank instead of assuming 100 g") func unknownWeight() {
+        #expect(MarkEMealPhoto.total([food(200, 30, 10, 12), food(nil, 10, 0, 2)]) == nil)
+    }
+
+    @Test("Setting a food to 0 g takes it out of the meal") func removedFood() {
+        #expect(MarkEMealPhoto.total([food(200, 30, 10, 12), food(0, 10, 0, 2)])?.carbsGrams == 60)
     }
 
     @Test("A real zero stays zero") func realZero() {
@@ -273,12 +283,13 @@ import Testing
 
     @Test("Impossible or empty answers are refused") func refused() {
         #expect(MarkEMealPhoto.total([]) == nil)
-        #expect(MarkEMealPhoto.total([food(200, -1, 20, 24)]) == nil)
-        #expect(MarkEMealPhoto.total([food(0, 0, 0, 0)]) == nil)
+        #expect(MarkEMealPhoto.total([food(200, -1, 10, 12)]) == nil)
         // More macros than food, even when another food on the plate is fine.
-        #expect(MarkEMealPhoto.total([food(200, 60, 20, 24), food(50, 40, 20, 5)]) == nil)
+        #expect(MarkEMealPhoto.total([food(200, 30, 10, 12), food(50, 80, 40, 10)]) == nil)
         // Every macro unknown is no estimate at all.
         #expect(MarkEMealPhoto.total([food(200, nil, nil, nil)]) == nil)
+        #expect(MarkEMealPhoto.plausibleGrams(0) == nil)
+        #expect(MarkEMealPhoto.plausibleGrams(99999) == nil)
     }
 
     @Test("Typed grams keep blank and zero apart") func typedGrams() {

@@ -4,15 +4,25 @@ import FoundationModels
 import ImageIO
 
 struct MealPhotoEstimate {
-    /// What the model thinks it saw, so a wrong guess is easy to spot.
-    let summary: String
-    let nutrients: MarkENutrients
-    /// Set only when the answer could change the carbs enough to matter.
-    let question: String?
+    var foods: [MarkEPhotoFood]
+    /// One tap-to-answer question about size, from Gemini only.
+    var question: MarkEPortionQuestion?
+    /// A question for the note box, from the phone model, which can't offer sizes to tap.
+    var hint: String?
+    let usedGemini: Bool
+    /// Why Gemini was not used even though there is a key.
+    var notice: String?
 }
 
-/// Estimates a meal's macros from a photo with Apple's on-device model. The photo never leaves the phone.
+struct MealPhotoKeys: Equatable {
+    var gemini = ""
+    /// Blank uses USDA's shared key, which has a small daily limit.
+    var usda = ""
+}
+
+/// Estimates a meal's macros from a photo. Gemini when there is a key, otherwise Apple's on-device model.
 ///
+/// Gemini gets only the photo, without its location or other details, and the typed note. USDA gets only food names.
 /// Also compiled on the Mac by `scripts/meal_photo_eval.swift`, so the accuracy test runs this exact prompt.
 @available(iOS 27.0, macOS 27.0, *) enum MealPhotoEstimator {
     enum Failure: LocalizedError {
@@ -33,6 +43,8 @@ struct MealPhotoEstimate {
             }
         }
     }
+
+    private struct BadStatus: Error { let code: Int }
 
     @Generable struct Food {
         @Guide(description: "Short food name, such as slice of pepperoni pizza") var name: String
@@ -69,9 +81,104 @@ struct MealPhotoEstimate {
         return SystemLanguageModel.default.capabilities.contains(.vision)
     }
 
-    static func estimate(_ image: CGImage, detail: String) async throws -> MealPhotoEstimate {
+    static func estimate(_ image: CGImage, note: String, keys: MealPhotoKeys) async throws -> MealPhotoEstimate {
+        let note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        var estimate: MealPhotoEstimate
+        if keys.gemini.isEmpty {
+            estimate = try await onPhone(image, detail: note)
+        } else {
+            do {
+                estimate = try await gemini(image, note: note, key: keys.gemini)
+            } catch Failure.notFood {
+                throw Failure.notFood
+            } catch {
+                try Task.checkCancellation()
+                let notice = notice(for: error)
+                do {
+                    estimate = try await onPhone(image, detail: note)
+                } catch Failure.unavailable {
+                    // the phone can't help either, so the Gemini problem is the one worth fixing
+                    throw GeminiProblem(errorDescription: notice)
+                }
+                estimate.notice = notice
+            }
+        }
+        guard !estimate.foods.isEmpty, estimate.foods.allSatisfy(MarkEMealPhoto.isPossible) else { throw Failure.failed }
+        estimate.foods = await withUSDA(estimate.foods, key: keys.usda)
+        try Task.checkCancellation()
+        return estimate
+    }
+
+    // MARK: - Gemini
+
+    private struct GeminiProblem: LocalizedError { let errorDescription: String? }
+
+    private static func gemini(_ image: CGImage, note: String, key: String) async throws -> MealPhotoEstimate {
+        let body = try MarkEGemini.body(jpeg: jpeg(from: image), note: note)
+        let answer = try MarkEGemini.parse(await post(body, to: MarkEGemini.url, header: "x-goog-api-key", key: key, timeout: 90))
+        guard answer.showsFood else { throw Failure.notFood }
+        return MealPhotoEstimate(foods: answer.foods, question: answer.question, usedGemini: true)
+    }
+
+    private static func notice(for error: Error) -> String {
+        switch (error as? BadStatus)?.code {
+        case 429:
+            return String(localized: "Gemini's free limit is used up for now, so try again later.")
+        case 400,
+             401,
+             403:
+            return String(localized: "Gemini refused the request. Check the key.")
+        default:
+            return String(localized: "Couldn't get an answer from Gemini.")
+        }
+    }
+
+    // MARK: - USDA
+
+    /// Swaps in USDA nutrition where there is a good match. Any miss or error keeps the AI's numbers, marked as a guess.
+    private static func withUSDA(_ foods: [MarkEPhotoFood], key: String) async -> [MarkEPhotoFood] {
+        await withTaskGroup(of: (Int, MarkENutrients?).self) { group in
+            for (index, food) in foods.enumerated() {
+                group.addTask {
+                    guard let body = try? MarkEUSDA.body(name: food.databaseName),
+                          let data = try? await post(
+                              body,
+                              to: MarkEUSDA.url,
+                              header: "X-Api-Key",
+                              key: key.isEmpty ? MarkEUSDA.demoKey : key,
+                              timeout: 10
+                          )
+                    else { return (index, nil) }
+                    return (index, try? MarkEUSDA.bestMatch(in: data, name: food.databaseName, near: food.per100g))
+                }
+            }
+            var foods = foods
+            for await (index, match) in group {
+                guard let match else { continue }
+                foods[index].per100g = match
+                foods[index].isFromUSDA = true
+            }
+            return foods
+        }
+    }
+
+    /// Keys go in a header, never the address, and nothing is cached on disk.
+    private static func post(_ body: Data, to url: URL, header: String, key: String, timeout: TimeInterval) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(key, forHTTPHeaderField: header)
+        request.httpBody = body
+        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { throw BadStatus(code: code) }
+        return data
+    }
+
+    // MARK: - Phone model
+
+    private static func onPhone(_ image: CGImage, detail: String) async throws -> MealPhotoEstimate {
         guard SystemLanguageModel.default.isAvailable else { throw Failure.unavailable }
-        let detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
         let answer: Answer
         var foods = [MarkEPhotoFood]()
         do {
@@ -100,15 +207,11 @@ struct MealPhotoEstimate {
                     generating: Nutrition.self,
                     options: GenerationOptions(samplingMode: .greedy)
                 ).content
-                let grams = food.count * food.gramsEach
                 foods.append(MarkEPhotoFood(
                     name: food.count == 1 ? food.name : "\(food.count) × \(food.name)",
-                    grams: grams,
-                    nutrients: MarkENutrients(
-                        carbsGrams: per100g.carbs,
-                        fatGrams: per100g.fat,
-                        proteinGrams: per100g.protein
-                    ).scaled(by: grams / 100)
+                    databaseName: food.name,
+                    grams: MarkEMealPhoto.plausibleGrams(food.count * food.gramsEach),
+                    per100g: MarkENutrients(carbsGrams: per100g.carbs, fatGrams: per100g.fat, proteinGrams: per100g.protein)
                 ))
             }
         } catch let failure as Failure {
@@ -117,17 +220,29 @@ struct MealPhotoEstimate {
             try Task.checkCancellation()
             throw Failure.failed
         }
-        guard let total = MarkEMealPhoto.total(foods) else { throw Failure.failed }
         return MealPhotoEstimate(
-            summary: foods.map { "\($0.name), about \(total.displayRounded($0.grams)) g" }.joined(separator: "\n"),
-            nutrients: total,
-            question: MarkEPhotoClarifier.singleQuestion(
+            foods: foods,
+            hint: MarkEPhotoClarifier.singleQuestion(
                 questionText: String(localized: "How much of this will you eat, or what is in it?"),
                 alternatives: [answer.lowestCarbs, answer.highestCarbs].map {
                     MarkEPhotoAlternative(label: "", nutrients: MarkENutrients(carbsGrams: $0))
                 }
-            )
+            ),
+            usedGemini: false
         )
+    }
+
+    // MARK: - Photo
+
+    /// Re-encoded from pixels alone, so location, time and camera details are left behind.
+    private static func jpeg(from image: CGImage) throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else {
+            throw Failure.failed
+        }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw Failure.failed }
+        return data as Data
     }
 
     /// Upright and small enough for the model, whatever the camera produced.

@@ -286,6 +286,9 @@ final class LogExport: Injectable {
                 secret: keychain.getValue(String.self, forKey: NightscoutConfig.Config.secretKey)
             )
             values.addTrioIdentifiers()
+            let mealPhotoKeys = MealPhotoKeys(keychain)
+            values.add(mealPhotoKeys.gemini, .secret)
+            values.add(mealPhotoKeys.usda, .secret)
         }
         values.add(tidepool: tidepoolManager?.getTidepoolServiceUI() as? TidepoolService)
         let (pump, cgm) = currentManagers()

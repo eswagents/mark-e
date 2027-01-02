@@ -218,7 +218,7 @@ struct MarkEVerifiedLabelStore: Sendable {
             perServing: label.perServing,
             updatedAt: label.updatedAt
         )
-        try writeProtected(current)
+        try MarkEProtectedFile.write(JSONEncoder().encode(current), to: fileURL)
     }
 
     func forget(barcode raw: String) throws {
@@ -230,7 +230,7 @@ struct MarkEVerifiedLabelStore: Sendable {
                 try FileManager.default.removeItem(at: fileURL)
             }
         } else {
-            try writeProtected(current)
+            try MarkEProtectedFile.write(JSONEncoder().encode(current), to: fileURL)
         }
     }
 
@@ -239,9 +239,11 @@ struct MarkEVerifiedLabelStore: Sendable {
         fresh.removeCachedResourceValue(forKey: .isExcludedFromBackupKey)
         return try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
     }
+}
 
-    private func writeProtected(_ records: [String: MarkEVerifiedLabel]) throws {
-        let encoded = try JSONEncoder().encode(records)
+/// Writes a private file whole or not at all, and keeps it out of backups.
+enum MarkEProtectedFile {
+    static func write(_ encoded: Data, to fileURL: URL) throws {
         let dir = fileURL.deletingLastPathComponent()
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -261,10 +263,9 @@ struct MarkEVerifiedLabelStore: Sendable {
         } else {
             try fm.moveItem(at: tempURL, to: fileURL)
         }
-        if (try? isExcludedFromBackup()) != true {
-            var mutableTarget = fileURL
-            try mutableTarget.setResourceValues(values)
-        }
+        // replacing a file can drop the flag, so set it again on the final one
+        var mutableTarget = fileURL
+        try mutableTarget.setResourceValues(values)
     }
 }
 
@@ -303,10 +304,27 @@ enum MarkEPhotoClarifier {
 
 /// One food the model saw in a meal photo.
 struct MarkEPhotoFood: Equatable {
+    enum Confidence: String, Decodable {
+        case high
+        case medium
+        case low
+    }
+
     let name: String
-    /// Weight of the food itself, not of any nutrient.
-    let grams: Decimal
-    let nutrients: MarkENutrients
+    /// A plain name to search the USDA database with.
+    let databaseName: String
+    /// Weight of the food itself, not of any nutrient. `nil` when it could not be judged, never a made-up 100 g.
+    var grams: Decimal?
+    var per100g: MarkENutrients
+    var isFromUSDA = false
+    /// `nil` when the model that answered does not rate itself.
+    var confidence: Confidence?
+    /// What showed the size, such as "fills half of a dinner plate".
+    var clues: String?
+
+    var nutrients: MarkENutrients {
+        grams.map { per100g.scaled(by: $0 / 100) } ?? MarkENutrients()
+    }
 }
 
 enum MarkEMealPhoto {
@@ -318,15 +336,22 @@ enum MarkEMealPhoto {
         let total = MarkENutrients(
             carbsGrams: sum(foods.map(\.nutrients.carbsGrams)),
             fatGrams: sum(foods.map(\.nutrients.fatGrams)),
-            proteinGrams: sum(foods.map(\.nutrients.proteinGrams))
+            proteinGrams: sum(foods.map(\.nutrients.proteinGrams)),
+            fiberGrams: sum(foods.map(\.nutrients.fiberGrams))
         )
         return total == MarkENutrients() ? nil : total
     }
 
-    private static func isPossible(_ food: MarkEPhotoFood) -> Bool {
-        let macros = [food.nutrients.carbsGrams, food.nutrients.fatGrams, food.nutrients.proteinGrams].compactMap { $0 }
+    static func isPossible(_ food: MarkEPhotoFood) -> Bool {
+        let macros = [food.per100g.carbsGrams, food.per100g.fatGrams, food.per100g.proteinGrams].compactMap { $0 }
         // 105% leaves room for rounding, as the barcode lookup does
-        return food.grams > 0 && macros.allSatisfy { $0 >= 0 } && macros.reduce(0, +) <= food.grams * 105 / 100
+        return (food.grams ?? 0) >= 0 && macros.allSatisfy { $0 >= 0 } && macros.reduce(0, +) <= 105
+            && (food.per100g.fiberGrams ?? 0) >= 0
+    }
+
+    /// A model's weight for one food, or `nil` when no single food on a plate weighs that.
+    static func plausibleGrams(_ grams: Decimal?) -> Decimal? {
+        grams.flatMap { $0 > 0 && $0 <= 3000 ? $0 : nil }
     }
 
     private static func sum(_ values: [Decimal?]) -> Decimal? {
