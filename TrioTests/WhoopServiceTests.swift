@@ -1538,6 +1538,14 @@ private final class StubRecoveryReader: WhoopRecoveryReader {
     var health: WhoopRecovery?
     private(set) var asked = 0
 
+    init() {
+        super.init(relayEnabled: { false })
+    }
+
+    override func askMac(_ url: URL?, force _: Bool) async -> WhoopMacAnswer {
+        await askMac(url)
+    }
+
     override func askMac(_: URL?) async -> WhoopMacAnswer {
         asked += 1
         return mac
