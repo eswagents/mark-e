@@ -694,14 +694,6 @@ extension Treatments {
             .sheet(isPresented: $showMealPhoto) {
                 if #available(iOS 27.0, *) { MealPhotoView(state: state) }
             }
-            .onAppear {
-                // Home can ask for the scanner directly. The request is honoured only briefly, so
-                // one left behind by a cancelled tap cannot open the camera out of nowhere later.
-                let asked = UserDefaults.standard.double(forKey: FoodScanShortcut.key)
-                guard asked > 0 else { return }
-                UserDefaults.standard.removeObject(forKey: FoodScanShortcut.key)
-                if FoodScanShortcut.isFresh(requestedAt: asked, now: Date()) { showFoodScanner = true }
-            }
             .alert("Error while processing Treatment", isPresented: $state.showDeterminationFailureAlert) {
                 Button("OK", role: .cancel) {
                     state.hideModal()
