@@ -455,16 +455,19 @@ import Testing
         storage.saveTempTargetsToStorage([gymTarget])
 
         // Wait briefly for BaseTempTargetsStorage's serial processQueue write.
-        var savedTargets: [TempTarget]?
+        // Looked up by name, never by position: a WhoopService another test in this serialized
+        // suite left running writes its own targets to this same file at a moment this test cannot
+        // control. The round trip and the cancellation are what is under test.
+        var mine: TempTarget?
         for _ in 0 ..< 40 {
-            savedTargets = fileStorage.retrieve(OpenAPS.Settings.tempTargets, as: [TempTarget].self)
-            if savedTargets?.first?.name == WhoopGymTarget.name { break }
+            mine = fileStorage.retrieve(OpenAPS.Settings.tempTargets, as: [TempTarget].self)?
+                .first { $0.name == WhoopGymTarget.name }
+            if mine != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        let freshRead = try #require(savedTargets)
-        #expect(freshRead.first?.name == WhoopGymTarget.name)
-        #expect(freshRead.first?.targetTop == 130)
-        #expect(freshRead.first?.duration == 240)
+        let freshRead = try #require(mine)
+        #expect(freshRead.targetTop == 130)
+        #expect(freshRead.duration == 240)
         #expect(storage.current()?.name == WhoopGymTarget.name)
 
         // Persist a cancellation entry (duration 0 at newer timestamp) and verify current() clears.
@@ -486,7 +489,12 @@ import Testing
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(storage.current() == nil)
-        #expect(storage.recent().count == 2)
+        // Found by what they are, not where they sit: a WhoopService another test left running
+        // writes its own targets to this same file at a moment this test cannot control. The round
+        // trip and the cancellation are what is under test, not the file's exact contents.
+        let all = storage.recent()
+        #expect(all.contains { $0.name == WhoopGymTarget.name && $0.duration == 240 })
+        #expect(all.contains { $0.duration == 0 && $0.createdAt > freshRead.createdAt })
     }
 
     @Test("BolusEnactmentResult distinguishes enacted, failed, and uncertain delivery") func testBolusEnactmentResultOutcomes() {
@@ -612,6 +620,417 @@ import Testing
 
         #expect(service.running == nil)
         #expect(service.note == "WHOOP is off, so insulin is unchanged. WHOOP Gym was cancelled.")
+    }
+
+    /// A workout that ended 15 minutes ago, with the phone set to one of the two dynamic ISF formulas.
+    private func serviceAfterWorkout(
+        sigmoid: Bool,
+        learnedCut: Int,
+        endedAgo: TimeInterval = 900
+    ) throws -> (service: WhoopService, end: Date) {
+        let settings = try #require(resolver.resolve(SettingsManager.self))
+        settings.preferences.useNewFormula = true
+        settings.preferences.sigmoid = sigmoid
+        settings.preferences.highTemptargetRaisesSensitivity = true
+        var learner = WhoopLearner()
+        learner.cut = learnedCut
+        defaults.set(try JSONEncoder().encode(learner), forKey: WhoopLearner.key)
+        let end = Date().addingTimeInterval(-endedAgo)
+        var session = WhoopSession()
+        for minute in 0 ..< 12 {
+            _ = session.finishMinute(150, at: end.addingTimeInterval(Double(minute - 11) * 60))
+        }
+        try #require(session.qualified)
+        defaults.set(try JSONEncoder().encode(session), forKey: "whoop.qualifiedSession")
+        let service = try makeUnlockedService()
+        service.refresh()
+        return (service, end)
+    }
+
+    @Test("Logarithmic and Sigmoid both get the cut and both leave a workout to learn from", arguments: [
+        true,
+        false
+    ]) func testBothFormulasLearn(sigmoid: Bool) throws {
+        let (service, end) = try serviceAfterWorkout(sigmoid: sigmoid, learnedCut: 20)
+        let window = WhoopDue.pick(scale: service.scale, observation: service.observations.first, now: .distantFuture)
+        #expect(abs(try #require(window).workoutEnd.timeIntervalSince(end)) < 1)
+        #expect((service.scale != nil) == sigmoid)
+        #expect(service.observations.isEmpty == sigmoid)
+        // Evan's own choice of formula is never touched.
+        #expect(resolver.resolve(SettingsManager.self)?.preferences.sigmoid == sigmoid)
+        #expect(resolver.resolve(SettingsManager.self)?.preferences.useNewFormula == true)
+    }
+
+    @Test(
+        "The Logarithmic cut ends three hours after the workout, however late it was noticed",
+        arguments: [0.25, 2.0]
+    ) func testCutTargetEndsWithTheWorkout(hoursAgo: Double) async throws {
+        let (_, end) = try serviceAfterWorkout(sigmoid: false, learnedCut: 20, endedAgo: hoursAgo * 3600)
+        try await waitUntil { try await gym.running() != nil }
+        let target = try #require(try await gym.running())
+        let late = target.end.timeIntervalSince(end.addingTimeInterval(3 * 3600))
+        // Whole minutes, rounded down, so it can stop up to a minute early but not late.
+        #expect(late <= 5 && late > -65)
+    }
+
+    @Test("A session Evan said was not a workout does not make the next one a repeat", arguments: [
+        (WhoopActivityLabel.lifting, 20),
+        (.dismissed, 10)
+    ]) func testDismissedIsNotARepeat(earlier: WhoopActivityLabel, cut: Int) throws {
+        let end = Date().addingTimeInterval(-4 * 3600)
+        var ledger = WhoopSessionLedger()
+        let earlierID = ledger.recordDetection(start: end.addingTimeInterval(-3600), end: end, label: .lifting)
+        // Tapping Dismiss is a correction, which is what sets the user's own label.
+        if earlier == .dismissed { ledger.applyCorrection(localID: earlierID, label: .dismissed, at: end) }
+        defaults.set(try JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+        let (service, _) = try serviceAfterWorkout(sigmoid: true, learnedCut: 20)
+        #expect(try #require(service.scale).percent == 100 - cut)
+    }
+
+    @Test("A second Logarithmic workout replaces the first one's cut") func testSecondWorkoutReplacesCut() async throws {
+        _ = try serviceAfterWorkout(sigmoid: false, learnedCut: 20, endedAgo: 2 * 3600)
+        try await waitUntil { try await gym.running() != nil }
+        let first = try #require(try await gym.running())
+
+        let (service, end) = try serviceAfterWorkout(sigmoid: false, learnedCut: 20)
+        try await waitUntil { try await gym.running() != first }
+        let second = try #require(try await gym.running())
+        #expect(second.isCut(after: end))
+        #expect(second.end > first.end.addingTimeInterval(1.5 * 3600))
+        // A repeat gets the whole learned cut, where the first got half.
+        #expect(second.target > first.target)
+        #expect(service.observations.count == 2)
+        // The first one ended. Two enabled targets would both reach the algorithm.
+        let context = coreDataStack.newTaskContext()
+        let enabled = try await context.perform {
+            try context.fetch(TempTargetStored.fetchRequest() as NSFetchRequest<TempTargetStored>).filter(\.enabled).count
+        }
+        #expect(enabled == 1)
+        // Leaving a cut running would keep writing to the shared temp targets file.
+        try await gym.cancel()
+    }
+
+    @Test("A Gym target keeps running when a workout ends, even after an earlier workout") func testGymIsNotReplaced() async throws {
+        try queue(Date().addingTimeInterval(-2 * 3600))
+        try await gym.start(authorized: { true })
+        let before = try #require(try await gym.running())
+        let (service, _) = try serviceAfterWorkout(sigmoid: false, learnedCut: 20)
+        try await waitUntil { service.note?.contains("already running") == true }
+        #expect(try await gym.running() == before)
+    }
+
+    @Test("A replacement that is not allowed leaves the first cut running") func testLockedReplacement() async throws {
+        try await gym.start(minutes: 60, target: 140, authorized: { true })
+        let first = try #require(try await gym.running())
+        var asked = 0
+        await #expect(throws: WhoopGymTarget.Failure.locked) {
+            try await gym.start(minutes: 120, target: 150, replacing: first) {
+                asked += 1
+                return asked == 1
+            }
+        }
+        #expect(try await gym.running() == first)
+    }
+
+    @Test("Only a cut is taken for a cut") func testIsCut() {
+        let end = Date()
+        func target(from start: Double, to finish: Double, name: String = WhoopGymTarget.name) -> WhoopGymTarget.Running {
+            .init(name: name, target: 140, start: end.addingTimeInterval(start * 60), end: end.addingTimeInterval(finish * 60))
+        }
+        #expect(target(from: 1, to: 179).isCut(after: end))
+        #expect(target(from: 120, to: 179).isCut(after: end))
+        // A four-hour Gym begun an hour before the end stops at the same moment as the cut would.
+        #expect(!target(from: -60, to: 180).isCut(after: end))
+        #expect(!target(from: 5, to: 245).isCut(after: end))
+        // The 90-minute target for a gym session still to come.
+        #expect(!target(from: 90, to: 180).isCut(after: end))
+        #expect(!target(from: 1, to: 179, name: "Exercise").isCut(after: end))
+    }
+
+    @Test("A workout noticed more than three hours late gets no cut, but is still learned from") func testLateWorkoutGetsNoCut(
+    ) async throws {
+        let (service, end) = try serviceAfterWorkout(sigmoid: false, learnedCut: 20, endedAgo: 3.5 * 3600)
+        #expect(service.deliveryAudit.entries.last?.stage == .blocked)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(try await gym.running() == nil)
+        #expect(abs(try #require(service.observations.first).workoutEnd.timeIntervalSince(end)) < 1)
+    }
+
+    @Test("A cut too small to deliver still leaves a workout to learn from") func testUndeliverableCutStillLearns() throws {
+        let (service, end) = try serviceAfterWorkout(sigmoid: false, learnedCut: 1)
+        #expect(service.deliveryAudit.entries.last?.stage == .blocked)
+        let observation = try #require(service.observations.first)
+        #expect(abs(observation.workoutEnd.timeIntervalSince(end)) < 1)
+    }
+
+    @Test("A cut learned down to nothing still leaves a workout to learn from") func testZeroCutStillLearns() throws {
+        let (service, end) = try serviceAfterWorkout(sigmoid: false, learnedCut: 0)
+        #expect(abs(try #require(service.observations.first).workoutEnd.timeIntervalSince(end)) < 1)
+    }
+
+    @Test(
+        "A second workout does not replace the first one's place in the queue",
+        arguments: [true, false]
+    ) func testSecondWorkoutKeepsFirst(sigmoid: Bool) throws {
+        let earlier = Date().addingTimeInterval(-3 * 3600)
+        if sigmoid {
+            let scale = WhoopInsulinScale(percent: 80, workoutEnd: earlier, reason: "Test")
+            defaults.set(try JSONEncoder().encode(scale), forKey: WhoopInsulinScale.key)
+        } else {
+            try queue(earlier)
+        }
+        let (service, end) = try serviceAfterWorkout(sigmoid: sigmoid, learnedCut: 20)
+        #expect(abs(try #require(service.observations.first).workoutEnd.timeIntervalSince(earlier)) < 1)
+        let newest = try #require(sigmoid ? service.scale?.workoutEnd : service.observations.last?.workoutEnd)
+        #expect(abs(newest.timeIntervalSince(end)) < 1)
+    }
+
+    // MARK: Learning from a finished workout
+
+    private func queue(_ workoutEnd: Date) throws {
+        defaults.set(try JSONEncoder().encode([WhoopObservation(workoutEnd: workoutEnd)]), forKey: WhoopObservation.key)
+    }
+
+    /// Glucose at 100 with a dip to 65 three hours in, one reading every five minutes.
+    private func storeGlucose(from end: Date, minutes: Range<Int>) async throws {
+        let context = coreDataStack.newTaskContext()
+        try await context.perform {
+            for minute in stride(from: minutes.lowerBound, to: minutes.upperBound, by: 5) {
+                let row = GlucoseStored(context: context)
+                row.id = UUID()
+                row.date = end.addingTimeInterval(Double(minute) * 60 + 1)
+                row.glucose = (175 ... 190).contains(minute) ? 65 : 100
+            }
+            try context.save()
+        }
+    }
+
+    /// A loop every five minutes at 2 U/hr, leaving out any hours in `missing`. When `quiet`, only
+    /// one loop in six says so and the rest leave that rate running, as Trio really does. The pump
+    /// refuses every order in the `refused` hours.
+    private func storeLoops(
+        from end: Date,
+        missing: Range<Int> = 0 ..< 0,
+        refused: Range<Int> = 0 ..< 0,
+        quiet: Bool = false
+    ) async throws {
+        try #require(resolver.resolve(FileStorage.self))
+            .save([BasalProfileEntry(start: "00:00:00", minutes: 0, rate: 0.2)], as: OpenAPS.Settings.basalProfile)
+        let context = coreDataStack.newTaskContext()
+        try await context.perform {
+            for minute in stride(from: 0, to: 360, by: 5) where !missing.contains(minute / 60) {
+                let row = OrefDetermination(context: context)
+                row.id = UUID()
+                row.timestamp = end.addingTimeInterval(Double(minute) * 60 + 1)
+                // Left unset, the model would fill in zeros, which means cancel. Trio stores nil.
+                let speaks = !quiet || minute % 30 == 0
+                row.rate = speaks ? 2 : nil
+                row.duration = speaks ? 30 : nil
+                row.enacted = !refused.contains(minute / 60)
+                row.insulinSensitivity = 50
+            }
+            try context.save()
+        }
+    }
+
+    private func learningService() throws -> WhoopService {
+        let stack = coreDataStack
+        // These tests store loops the pump acted on, which only a closed loop produces. Left open,
+        // the service would rightly report that learning is paused.
+        try #require(resolver.resolve(SettingsManager.self)).settings.dosingMode = .closed
+        let service = WhoopService(
+            resolver: resolver, defaults: defaults, gym: gym, contextProvider: { stack.newTaskContext() }
+        )
+        try #require(service.insulinLock == nil)
+        return service
+    }
+
+    @Test("An open loop is given as the reason learning is paused") func testOpenLoopPausesLearning() throws {
+        let settings = try #require(resolver.resolve(SettingsManager.self))
+        settings.settings.dosingMode = .open
+        let service = WhoopService(resolver: resolver, defaults: defaults, gym: gym)
+        #expect(service.learningNote == WhoopLearner.pausedReason(loopEnacts: false))
+        // The constrained modes do enact, so they are not paused.
+        for mode in [DosingMode.closed, .lowGlucoseSuspend, .basalTesting] {
+            settings.settings.dosingMode = mode
+            #expect(service.learningNote == nil)
+        }
+    }
+
+    @Test("A finished Logarithmic workout is learned from once, however often the rate was repeated", arguments: [
+        true,
+        false
+    ]) func testLearnsFromTargetRoute(quiet: Bool) async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end, quiet: quiet)
+        let service = try learningService()
+        service.refresh()
+        try await waitUntil { !service.learner.lessons.isEmpty }
+        let lesson = try #require(service.learner.lessons.first)
+        #expect(lesson.wentLow == true)
+        // Worked out separately from the insulin curve: 14.8%. Losing the quiet loops' insulin would
+        // make it six times that, and hit the 30% limit.
+        #expect(service.learner.estimates == [15])
+        #expect(service.learner.cut > 0 && service.learner.cut <= WhoopLearner.maxCut)
+        #expect(service.observations.isEmpty)
+        #expect(service.learningNote == nil)
+    }
+
+    @Test("Late glucose is waited for, then learned from") func testWaitsForLateGlucose() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 240)
+        try await storeLoops(from: end)
+        let service = try learningService()
+        service.refresh()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(service.learner.lessons.isEmpty)
+        #expect(service.observations.count == 1)
+        #expect(service.learningNote != nil)
+
+        try await storeGlucose(from: end, minutes: 240 ..< 360)
+        service.refresh()
+        try await waitUntil { !service.learner.lessons.isEmpty }
+        #expect(service.learningNote == nil)
+    }
+
+    @Test("A hole in the loop record teaches nothing") func testLoopGapTeachesNothing() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end, missing: 1 ..< 3)
+        let service = try learningService()
+        service.refresh()
+        try await waitUntil { service.observations.isEmpty }
+        try await waitUntil { service.note?.hasPrefix("Skipped learning because the insulin record") == true }
+        #expect(service.learner.lessons.isEmpty)
+    }
+
+    @Test("A hole in the loop record is not waited on, even while glucose is missing too") func testLoopGapDoesNotWait() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 240)
+        try await storeLoops(from: end, missing: 4 ..< 6)
+        let service = try learningService()
+        service.refresh()
+        try await waitUntil { service.observations.isEmpty }
+        #expect(service.learner.lessons.isEmpty)
+    }
+
+    @Test("A session dismissed by mistake is learned from again") func testDismissedByMistake() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        var ledger = WhoopSessionLedger()
+        let id = ledger.recordDetection(start: end.addingTimeInterval(-3600), end: end, label: .lifting)
+        defaults.set(try JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end)
+        let service = try learningService()
+        service.refresh()
+        try await waitUntil { !service.learner.lessons.isEmpty }
+        let learned = service.learner.cut
+
+        service.correctSession(localID: id, label: .dismissed)
+        #expect(service.learner.lessons.isEmpty)
+        service.correctSession(localID: id, label: .lifting)
+        #expect(service.observations.count == 1)
+        service.refresh()
+        try await waitUntil { !service.learner.lessons.isEmpty }
+        #expect(service.learner.cut == learned)
+        #expect(service.learner.estimates.count == 1)
+    }
+
+    @Test("Dismissing a session while its numbers are being read still counts") func testDismissedWhileReading() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        var ledger = WhoopSessionLedger()
+        let id = ledger.recordDetection(start: end.addingTimeInterval(-3600), end: end, label: .lifting)
+        defaults.set(try JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end)
+        let stack = coreDataStack
+        var dismiss: () -> Void = {}
+        // Opening the database is the first thing each read does, so this lands in the middle of one.
+        let service = WhoopService(resolver: resolver, defaults: defaults, gym: gym, contextProvider: {
+            if Thread.isMainThread { dismiss() } else { DispatchQueue.main.sync { dismiss() } }
+            return stack.newTaskContext()
+        })
+        try #require(service.insulinLock == nil)
+        dismiss = { [weak service] in service?.correctSession(localID: id, label: .dismissed) }
+        service.refresh()
+        try await waitUntil { service.observations.isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(service.learner.lessons.isEmpty)
+    }
+
+    @Test("A session dismissed before it ended is never queued by correcting it") func testDismissedMidWorkout() throws {
+        // What answering Neither leaves behind: an end time that is only when the question was answered.
+        let tapped = Date().addingTimeInterval(-600)
+        var ledger = WhoopSessionLedger()
+        let id = ledger.recordDetection(start: tapped.addingTimeInterval(-600), end: tapped, label: .dismissed)
+        defaults.set(try JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+        let service = try learningService()
+        service.correctSession(localID: id, label: .lifting)
+        #expect(service.observations.isEmpty)
+        service.correctSession(localID: id, label: .dismissed)
+        service.correctSession(localID: id, label: .lifting)
+        #expect(service.observations.isEmpty)
+    }
+
+    @Test("Hours when the pump refused every order teach nothing") func testRefusedOrdersTeachNothing() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end, refused: 1 ..< 3)
+        let service = try learningService()
+        service.refresh()
+        try await waitUntil { service.observations.isEmpty }
+        #expect(service.learner.lessons.isEmpty)
+    }
+
+    @Test("A cut is never the exact length that marks an early gym target") func testLateCutIsNotEarlyGym() async throws {
+        _ = try serviceAfterWorkout(sigmoid: false, learnedCut: 20, endedAgo: 89.5 * 60)
+        try await waitUntil { try await gym.running() != nil }
+        #expect(try #require(try await gym.running()).isEarlyGym == false)
+    }
+
+    @Test("Asking the Mac again and failing says so, and keeps the score") func testFailedAskSaysSo() async throws {
+        let night = WhoopRecovery(night: Date(), readAt: Date(), recoveryScore: 60, source: .whoop)
+        defaults.set(try JSONEncoder().encode(night), forKey: "whoop.recovery")
+        let service = try makeUnlockedService()
+        try #require(service.recovery?.recoveryScore == 60)
+        #expect(service.macNote == nil)
+        // Nothing listens on this port, so the phone is refused at once.
+        #expect(service.setMacAddress("https://127.0.0.1:9"))
+        await service.readRecovery(force: true)
+        #expect(service.recovery?.recoveryScore == 60)
+        #expect(service.macNote?.contains("Could not reach") == true)
+    }
+
+    @Test("A dismissed session teaches nothing, before or after it was learned from") func testDismissed() async throws {
+        let end = Date().addingTimeInterval(-6 * 3600 - 60)
+        var ledger = WhoopSessionLedger()
+        let id = ledger.recordDetection(start: end.addingTimeInterval(-3600), end: end, label: .lifting)
+        defaults.set(try JSONEncoder().encode(ledger), forKey: WhoopSessionLedger.defaultsKey)
+        try queue(end)
+        try await storeGlucose(from: end, minutes: 0 ..< 360)
+        try await storeLoops(from: end)
+
+        let after = try learningService()
+        after.refresh()
+        try await waitUntil { !after.learner.lessons.isEmpty }
+        after.correctSession(localID: id, label: .dismissed)
+        #expect(after.learner.lessons.isEmpty)
+        #expect(after.learner.cut == WhoopLearner.startingCut)
+
+        try queue(end)
+        let before = try learningService()
+        before.refresh()
+        try await waitUntil { before.observations.isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(before.learner.lessons.isEmpty)
     }
 
     @Test("With the switch off, confirmSafety discards a stored scale") func testStoredScaleDiscarded() throws {
@@ -1110,5 +1529,96 @@ import Testing
         audit.append(WhoopDeliveryReceipt(action: "gym_start", stage: .enacted, targetMGDL: 130, detail: "ok"))
         audit.append(WhoopDeliveryReceipt(action: "gym_cancel", stage: .cancelled, detail: "user"))
         #expect(audit.entries.suffix(3).map(\.stage) == [.blocked, .enacted, .cancelled])
+    }
+}
+
+/// Answers in place of the Mac mini and Apple Health.
+private final class StubRecoveryReader: WhoopRecoveryReader {
+    var mac: WhoopMacAnswer = .notSetUp
+    var health: WhoopRecovery?
+    private(set) var asked = 0
+
+    override func askMac(_: URL?) async -> WhoopMacAnswer {
+        asked += 1
+        return mac
+    }
+
+    override func readLastNight(now _: Date, calendar _: Calendar) async -> WhoopRecovery? { health }
+}
+
+@Suite("WHOOP recovery source") @MainActor struct WhoopRecoverySourceTests {
+    private let reader = StubRecoveryReader()
+    private let defaults: UserDefaults
+    private let service: WhoopService
+    private let morning: Date
+
+    init() throws {
+        defaults = try #require(UserDefaults(suiteName: "whoop.recovery.\(UUID().uuidString)"))
+        service = WhoopService(resolver: Assembler([]).resolver, defaults: defaults, recoveryReader: reader)
+        morning = try #require(Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()))
+    }
+
+    private func macNight(_ state: String = "SCORED") -> WhoopMacAnswer {
+        let values = WhoopMacRecovery.Values(
+            recoveryScore: 41, hrvMs: 62, restingHeartRate: 55, respiratoryRate: 15,
+            oxygenPercent: 96, skinTempC: 33, sleepHours: 7
+        )
+        return .night(.init(night: morning.addingTimeInterval(-3600), scoreState: state, values: values, normal: values))
+    }
+
+    private func healthNight() -> WhoopRecovery {
+        WhoopRecovery(
+            night: morning.addingTimeInterval(-3600), readAt: morning,
+            restingHeartRate: 52, respiratoryRate: nil, oxygenSaturation: nil, sleepHours: 7, source: .appleHealth
+        )
+    }
+
+    @Test("A scored night is kept and not asked for again that day") func scoredIsKept() async {
+        reader.mac = macNight()
+        await service.readRecovery(at: morning)
+        #expect(service.recovery?.recoveryScore == 41)
+        await service.readRecovery(at: morning.addingTimeInterval(3600))
+        #expect(reader.asked == 1)
+        let relaunched = WhoopService(resolver: Assembler([]).resolver, defaults: defaults, recoveryReader: reader)
+        #expect(relaunched.recovery?.source == .whoop)
+    }
+
+    @Test("While WHOOP is scoring, the backup shows and is then replaced") func pendingThenScored() async {
+        reader.mac = macNight("PENDING_SCORE")
+        reader.health = healthNight()
+        await service.readRecovery(at: morning)
+        #expect(service.recovery?.source == .appleHealth)
+        reader.mac = macNight()
+        await service.readRecovery(at: morning.addingTimeInterval(60)) // too soon to ask again
+        #expect(reader.asked == 1)
+        await service.readRecovery(at: morning.addingTimeInterval(601))
+        #expect(service.recovery?.source == .whoop)
+    }
+
+    @Test("The backup never replaces WHOOP's own reading of the same night") func backupDoesNotReplaceWhoop() async {
+        reader.mac = macNight()
+        await service.readRecovery(at: morning)
+        reader.mac = .unreachable
+        reader.health = healthNight()
+        await service.readRecovery(at: morning.addingTimeInterval(700), force: true)
+        #expect(service.recovery?.source == .whoop)
+    }
+
+    @Test("Sleeping past noon is not written off for the day") func lateSleepIsStillRead() async {
+        let afternoon = morning.addingTimeInterval(5 * 3600)
+        await service.readRecovery(at: afternoon)
+        #expect(service.recovery == nil)
+        reader.health = healthNight()
+        await service.readRecovery(at: afternoon.addingTimeInterval(601))
+        #expect(service.recovery?.restingHeartRate == 52)
+    }
+
+    @Test("Only an https address is saved, and clearing it is allowed") func macAddressIsChecked() {
+        #expect(!service.setMacAddress("http://mac.example.ts.net"))
+        #expect(service.macAddress == "")
+        #expect(service.setMacAddress("mac.example.ts.net"))
+        #expect(service.macAddress == "mac.example.ts.net")
+        #expect(service.setMacAddress(" "))
+        #expect(service.macAddress == "")
     }
 }

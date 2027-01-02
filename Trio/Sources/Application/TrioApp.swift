@@ -84,6 +84,7 @@ extension Notification.Name {
         _ = resolver.resolve(GlucoseAlertCoordinator.self)!
         _ = resolver.resolve(NotLoopingMonitor.self)!
         resolver.resolve(WhoopService.self)!.start()
+        Task { @MainActor in ReviewFeed.shared.start() }
         _ = DeviceAlertsStore.shared
         // Last: needs the pump manager's AlertResponder registration and the
         // seeded DeviceAlertsStore in place before re-presenting alerts.

@@ -1161,8 +1161,11 @@ private enum W4Evaluator {
 }
 
 @Suite("WHOOP cut policy by session type") struct WhoopCutPolicyTests {
-    @Test("Lifting earns the whole cut, an isolated walk earns none") func shareBySessionType() {
-        #expect(WhoopCutPolicy.share(label: .lifting, isRepeatInCluster: false) == 1)
+    @Test("A lifting session on its own earns half the cut, an isolated walk earns none") func shareBySessionType() {
+        // A session with no other within the cluster window barely moved his chance of going low in
+        // the later, higher-insulin regime, so it is halved. Clustering is what the risk sat on.
+        #expect(WhoopCutPolicy.isolatedShare == 0.5)
+        #expect(WhoopCutPolicy.share(label: .lifting, isRepeatInCluster: false) == WhoopCutPolicy.isolatedShare)
         #expect(WhoopCutPolicy.share(label: .walk, isRepeatInCluster: false) == 0)
         #expect(WhoopCutPolicy.share(label: .dismissed, isRepeatInCluster: false) == 0)
         // Nothing in the export measured cardio, so it is reduced rather than trusted or ignored.
@@ -1206,7 +1209,8 @@ private enum W4Evaluator {
     }
 
     @Test("The applied cut scales the learned cut and never goes negative") func cutScalesTheLearnedCut() {
-        #expect(WhoopCutPolicy.cut(from: 20, label: .lifting, isRepeatInCluster: false) == 20)
+        #expect(WhoopCutPolicy.cut(from: 20, label: .lifting, isRepeatInCluster: false) == 10)
+        #expect(WhoopCutPolicy.cut(from: 20, label: .lifting, isRepeatInCluster: true) == 20)
         #expect(WhoopCutPolicy.cut(from: 20, label: .walk, isRepeatInCluster: false) == 0)
         #expect(WhoopCutPolicy.cut(from: 20, label: .cardio, isRepeatInCluster: false) == 10)
         #expect(WhoopCutPolicy.cut(from: 20, label: .walk, isRepeatInCluster: true) == 20)
@@ -1227,9 +1231,13 @@ private enum W4Evaluator {
         #expect(cluster.contains("full cut"))
         let dismissed = WhoopCutPolicy.reason(label: .dismissed, isRepeatInCluster: false, cut: 0)
         #expect(dismissed.contains("not a workout"))
-        // Lifting is the plain case and must not claim anything about evidence.
-        let lifting = WhoopCutPolicy.reason(label: .lifting, isRepeatInCluster: false, cut: 20)
+        // Lifting was measured, so a halved lone session must not be called untested.
+        let lifting = WhoopCutPolicy.reason(label: .lifting, isRepeatInCluster: false, cut: 10)
         #expect(!lifting.contains("untested"))
+        #expect(lifting.contains("on its own"))
+        #expect(lifting.contains("half"))
+        // A clustered session takes the whole cut, so it must not talk about halving.
+        #expect(!WhoopCutPolicy.reason(label: .lifting, isRepeatInCluster: true, cut: 20).contains("half"))
     }
 }
 
@@ -1549,5 +1557,154 @@ private enum W4Evaluator {
                 #expect(target <= Decimal(WhoopTargetCut.maxTarget))
             }
         }
+    }
+}
+
+// MARK: - Learning on the temp-target route
+
+/// The percentage route saves a `WhoopInsulinScale`, and `learnIfDue` waits on one. The target
+/// route saved nothing, so under logarithmic dynamic ISF — what Evan actually runs — every
+/// workout ended with no record for the learner to score, and the cut never moved.
+@Suite("WHOOP learning on the temp-target route") struct WhoopTargetRouteLearningTests {
+    static let end = Date(timeIntervalSince1970: 1_767_000_000)
+
+    /// Logarithmic preferences, the setting that sends the cut down the target route.
+    static func logarithmic() -> Preferences {
+        var preferences = Preferences()
+        preferences.useNewFormula = true
+        preferences.sigmoid = false
+        preferences.highTemptargetRaisesSensitivity = true
+        preferences.halfBasalExerciseTarget = 160
+        return preferences
+    }
+
+    @Test("A cut delivered as a target leaves a window the learner can score") func targetRouteLeavesAWindow() {
+        let preferences = Self.logarithmic()
+        // The percentage route is refused here, which is what used to end learning.
+        #expect(!WhoopInsulinScale.allowed(mock: true, uploading: false, preferences: preferences))
+        guard case .target = WhoopCutRoute.route(
+            cut: 20, mock: true, uploading: false, preferences: preferences
+        ) else {
+            Issue.record("a 20% cut should be delivered as a target under logarithmic dynamic ISF")
+            return
+        }
+
+        let observation = WhoopObservation(workoutEnd: Self.end)
+        // The learner reads the same six hours it reads on the percentage route.
+        #expect(observation.end == Self.end.addingTimeInterval(WhoopInsulinScale.observationHours * 3600))
+        #expect(WhoopDue.pick(scale: nil, observation: observation, now: observation.end) == .target(observation))
+    }
+
+    @Test("Nothing is scored before the window closes") func nothingIsDueEarly() {
+        let observation = WhoopObservation(workoutEnd: Self.end)
+        #expect(WhoopDue.pick(scale: nil, observation: observation, now: Self.end) == nil)
+        #expect(WhoopDue.pick(
+            scale: nil, observation: observation, now: observation.end.addingTimeInterval(-1)
+        ) == nil)
+        #expect(WhoopDue.pick(scale: nil, observation: nil, now: Self.end) == nil)
+    }
+
+    /// A change of dynamic ISF setting mid-window can leave both records behind. The scale is the
+    /// one the algorithm actually dosed on, so it is scored and cleared first.
+    @Test("With two workouts due, the older is scored first, or it would be lost") func olderWorkoutIsScoredFirst() {
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: Self.end, reason: "test")
+        let observation = WhoopObservation(workoutEnd: Self.end.addingTimeInterval(-600))
+        #expect(WhoopDue.pick(scale: scale, observation: observation, now: scale.end) == .target(observation))
+        let later = WhoopObservation(workoutEnd: Self.end.addingTimeInterval(600))
+        #expect(WhoopDue.pick(scale: scale, observation: later, now: later.end) == .percentage(scale))
+    }
+
+    @Test("Either route reports the window the learner should read") func windowIsReportedForBothRoutes() {
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: Self.end, reason: "test")
+        let observation = WhoopObservation(workoutEnd: Self.end)
+        #expect(WhoopDue.percentage(scale).workoutEnd == Self.end)
+        #expect(WhoopDue.percentage(scale).end == scale.end)
+        #expect(WhoopDue.target(observation).workoutEnd == Self.end)
+        #expect(WhoopDue.target(observation).end == observation.end)
+        // Both routes score exactly the same span, so a lesson means the same thing either way.
+        #expect(WhoopDue.percentage(scale).end == WhoopDue.target(observation).end)
+    }
+
+    /// The record has to outlive a restart, or a cut delivered before the app was killed teaches
+    /// nothing — the failure this whole change exists to end.
+    @Test("The observation survives a round trip through storage") func observationRoundTrips() throws {
+        let observation = WhoopObservation(workoutEnd: Self.end)
+        let data = try JSONEncoder().encode(observation)
+        let back = try JSONDecoder().decode(WhoopObservation.self, from: data)
+        #expect(back == observation)
+        #expect(back.end == observation.end)
+    }
+}
+
+/// `OrefDetermination.timestamp` is set only by `reportEnacted`, which does not run while dosing
+/// automation is off. An open loop therefore records no window, so every workout is skipped six
+/// hours later with a note about an incomplete insulin record — which reads like a data glitch
+/// rather than a setting. The screen has to say so up front instead.
+@Suite("WHOOP learning needs a loop that enacts") struct WhoopLearningPausedTests {
+    @Test("An open loop is named as the reason nothing is learned") func openLoopIsNamed() throws {
+        let paused = try #require(WhoopLearner.pausedReason(loopEnacts: false))
+        #expect(paused.contains("open"))
+        #expect(paused.contains("Closed Loop"))
+        #expect(WhoopLearner.pausedReason(loopEnacts: true) == nil)
+    }
+}
+
+/// A window used to be discarded the instant its six hours were up, before anything checked
+/// whether the glucose had finished arriving. Trio reads glucose from Nightscout, which backfills
+/// after the phone has been offline, so a workout that was merely late looked exactly like one
+/// that was never covered — and was thrown away for good.
+@Suite("WHOOP waits for late glucose before giving up on a workout") struct WhoopLateGlucoseTests {
+    static let end = Date(timeIntervalSince1970: 1_767_000_000)
+
+    @Test("A window whose glucose is still arriving is kept, not dropped") func lateGlucoseIsWaitedFor() {
+        let due = WhoopDue.target(WhoopObservation(workoutEnd: Self.end))
+        // The moment the window closes is exactly when backfill is most likely still outstanding.
+        #expect(due.isWorthRetrying(at: due.end))
+        #expect(due.isWorthRetrying(at: due.end.addingTimeInterval(WhoopDue.grace - 1)))
+    }
+
+    @Test("Waiting stops, so a genuinely uncovered workout is not retried forever") func waitingEnds() {
+        let due = WhoopDue.target(WhoopObservation(workoutEnd: Self.end))
+        #expect(!due.isWorthRetrying(at: due.givingUpAt))
+        #expect(!due.isWorthRetrying(at: due.givingUpAt.addingTimeInterval(1)))
+        #expect(due.givingUpAt == due.end.addingTimeInterval(WhoopDue.grace))
+    }
+
+    @Test("Both routes wait the same, so neither loses workouts the other keeps") func bothRoutesWaitAlike() {
+        let scale = WhoopInsulinScale(percent: 80, workoutEnd: Self.end, reason: "test")
+        let percentage = WhoopDue.percentage(scale)
+        let target = WhoopDue.target(WhoopObservation(workoutEnd: Self.end))
+        #expect(percentage.givingUpAt == target.givingUpAt)
+        // Nothing is waited on while the cut is still running: the window outlasts the fade first.
+        #expect(percentage.end > Self.end.addingTimeInterval(WhoopInsulinScale.fadeHours * 3600))
+    }
+}
+
+/// Once the learner can actually learn, it can also learn its way to a zero cut — and a zero cut
+/// used to stop every future workout from being recorded, because `workoutEnded` returns before
+/// it saves anything when the cut is zero. Nothing would ever be scored again and the cut could
+/// never climb back. The 60th percentile reaches zero whenever most recent workouts needed no
+/// cut, which his own matched-control study puts near the boundary, so this is reachable.
+@Suite("WHOOP a zero cut does not end learning") struct WhoopZeroCutTests {
+    @Test("A zero learned cut leaves nothing to deliver, whatever the session was") func zeroLearnedCutZeroesEveryLabel() {
+        for label in [WhoopActivityLabel.lifting, .walk, .cardio, .other, .unknown] {
+            for repeated in [true, false] {
+                #expect(WhoopCutPolicy.cut(from: 0, label: label, isRepeatInCluster: repeated) == 0)
+            }
+        }
+        // Even the highest-share case — lifting, clustered — delivers nothing, so the guard in
+        // `workoutEnded` fires for every workout. `WhoopMasterSwitchTests` checks that it still
+        // queues the workout to be learned from.
+        #expect(WhoopCutPolicy.share(label: .lifting, isRepeatInCluster: true) == 1)
+    }
+
+    @Test("A learned cut above zero still reaches the session types that earn it") func nonZeroLearnedCutStillDelivers() {
+        #expect(WhoopCutPolicy.cut(from: 10, label: .lifting, isRepeatInCluster: true) == 10)
+        // Halved rather than zero, so a lone session still delivers something and is still scored.
+        #expect(WhoopCutPolicy.cut(from: 10, label: .lifting, isRepeatInCluster: false) == 5)
+        // The lock is the learned cut being zero, not the share being zero: an isolated walk
+        // earns nothing by design, and that is a separate, evidenced decision.
+        #expect(WhoopCutPolicy.cut(from: 10, label: .walk, isRepeatInCluster: false) == 0)
+        #expect(WhoopCutPolicy.share(label: .dismissed, isRepeatInCluster: true) == 0)
     }
 }

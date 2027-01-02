@@ -36,10 +36,36 @@ sessions clustered together, not from every session:
 
 | Session | Cut |
 |---|---|
-| Lifting | the full learned cut |
-| A second session within 6 hours, of any kind | the full learned cut |
+| A second session within 6 hours, of any kind (one dismissed as not a workout does not count as the first) | the full learned cut |
+| Lifting on its own | half |
 | A walk on its own | none; isolated walks showed no extra risk |
 | Cardio, or anything unlabelled | half, and the screen says it is untested |
+
+Re-running that replay with a matched baseline taken only from the six hours *before* each window,
+split at the point where his daily insulin total rose, sharpened this. In the later, higher-insulin
+period a session with nothing else near it barely raised the chance of going low at all, while
+back-to-back sessions still doubled the severe lows in both periods. So clustering is what earns the
+whole cut, and a lone session is halved whatever kind it was.
+
+**Both dynamic ISF formulas work, and both teach it.** Sigmoid gets the cut as a percentage and
+Logarithmic gets it as a temp target, because that is the form each one can deliver. WHOOP never
+changes which formula is chosen. A cut too small to send as a target changes no insulin, but the
+workout is still learned from. Without that, a cut learned down to a few percent would stay there.
+
+**What it refuses to learn from.** A workout needs six hours of glucose and of loop records. Late
+glucose is waited for, up to six more hours. Missed loops never arrive, and would make the insulin
+look smaller and the cut look bigger than it was, so a gap of more than 30 minutes means no lesson.
+A session dismissed as not a workout teaches nothing, and takes back what it taught if it was
+already learned from, unless it is put back. Two workouts close together are both learned from,
+oldest first. A loop that leaves the running rate alone stores none, so the insulin is counted from
+the last rate set until it runs out, then from the basal schedule. Loops the pump refused do not
+count as records, so a suspended or empty pump teaches nothing. Neither does Open Loop, where
+nothing is delivered: learning needs Closed Loop on the Pump Simulator.
+
+**Details → Learning** says so plainly when the loop is open, rather than leaving it to a note six
+hours later about an incomplete insulin record. It also shows the cut, how many workouts it came
+from, each kind of workout and how many went under 80, and how sure it is. "Still learning" gives the range the very next workout could
+move the cut to. "Settled" needs at least ten workouts and a next step of three points or less.
 
 ## The gates and caps
 
@@ -52,7 +78,10 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
   is enacted, not only when the cut started, because settings can change mid-loop.
 - **Capped at 30%**, and the algorithm clamps anything stored outside 70–100% back into range.
 - **Expires on its own.** The cut holds at full strength for 90 minutes, then fades to nothing by
-  3 hours. A temp target carries its own duration, so it still ends if the app never runs again.
+  3 hours after the workout. On Logarithmic it is one flat temp target that stops at the same moment,
+  counted from the workout and not from when the app noticed it, and a workout noticed later than that
+  gets no cut. A second workout's cut replaces the first's and runs until 3 hours after the second.
+  A Gym target, or one set by hand, is left alone. A temp target carries its own duration, so it still ends if the app never runs again.
 - **Fails safe.** Stale heart rate (older than 2 minutes), a disconnected strap, implausible
   readings, or settings that cannot be read all mean no adjustment. No change is always the
   default; the app returns to normal insulin rather than carrying on with an old number.
@@ -69,9 +98,20 @@ Every one of these is in the code tree and covered by tests that run in CI on ea
 
 ## Overnight recovery, which changes nothing
 
-The app reads four things out of Apple Health each morning, which is where the WHOOP app writes
-them: resting heart rate, breathing rate, blood oxygen, and time asleep. They are shown on the
-WHOOP screen under **Details → Last night**.
+Each morning the app asks Evan's own Mac for WHOOP's numbers: Recovery score, heart rate
+variability, resting heart rate, breathing rate, blood oxygen, skin temperature and time asleep,
+each compared with his usual over the last month. **This morning**, at the top of the WHOOP screen,
+gives the short version: the score, one plain sentence, and the last week as a small chart.
+Every number, with where it came from, is under **Details → Last night**.
+
+**"Not like your usual"** appears only when at least three of four signals (resting heart rate, HRV,
+skin temperature, breathing rate) are off in the rough direction on the same morning. It is meant to
+be rare. It names what is off, never an illness, and changes nothing. It and the chart come from the
+Mac only, so the Apple Health backup shows neither.
+
+If the Mac cannot be reached, or WHOOP has not scored the night yet, the app shows what the WHOOP
+app wrote to Apple Health instead (resting heart rate, breathing rate, blood oxygen, time asleep),
+labels it as the backup, and asks the Mac again every ten minutes.
 
 **None of it touches insulin.** `WhoopRecovery.approvedForDosing` is `false`, and `percent` has no
 curve to apply, so every input returns 100 (no change). Two reasons it stays that way:
@@ -88,11 +128,17 @@ rate of 0, blood oxygen given as 96 instead of 0.96, 30 hours of sleep) is dropp
 clamped; and if nothing fresh has arrived by noon local time the screen says so instead of
 showing yesterday's night as if it were last night.
 
-This deliberately does **not** use the WHOOP API. That would need an OAuth client secret and a
-rotating refresh token, so a server, and its terms forbid use in a medical device. The cost is
-that Apple Health carries no HRV and no WHOOP Recovery score. Workouts are not read from Health
-either: WHOOP logs one up to 20 minutes late, so it would arrive after the cut it was meant to
-trigger was needed. Workouts come over Bluetooth instead, live.
+The app itself never signs in to WHOOP and holds no WHOOP secret. Either Evan's Mac mini or his
+own private Cloudflare Worker relay (`DeveloperDocs/WHOOP-CLOUD-RELAY.md`) talks to WHOOP and holds
+the encrypted WHOOP OAuth credentials. Only the Worker address and private relay key (stored in the
+phone's Keychain, never in this repository) are entered on the WHOOP screen. Left unconfigured, the
+app uses Apple Health alone. Workouts are not read from Health for insulin either: WHOOP logs one up
+to 20 minutes late, so it would arrive after the cut it was meant to trigger was needed. Workouts
+come over Bluetooth instead, live.
+
+A separate **Workout review** screen (under **WHOOP → Details**) can pull 90-day WHOOP workouts and
+current day strain from the private relay (or optional Mac / Apple Health / imported CSV) to compare
+against local Bluetooth detections without touching insulin or the learner.
 
 ## Meal photo estimates
 
