@@ -33,7 +33,7 @@ enum Icon_: String, CaseIterable, Identifiable {
         case .catWithPod,
              .catWithPodWhite: .catWithPod
         case .wilford: .diabeetus
-        case .westGlass, .westCarbonSilver, .westMidnightIceBlue, .westForestMint, .westCreamGold: .west
+        case .westGlass, .westCarbonSilver, .westMidnightIceBlue, .westForestMint, .westCreamGold: .markE
         }
     }
 
@@ -70,7 +70,7 @@ enum IconDesign: CaseIterable, Identifiable {
     case trio
     case catWithPod
     case diabeetus
-    case west
+    case markE
 
     var id: Self { self }
 
@@ -79,9 +79,13 @@ enum IconDesign: CaseIterable, Identifiable {
         case .trio: String(localized: "Trio", comment: "App icon design")
         case .catWithPod: String(localized: "Cat with Pod", comment: "App icon design")
         case .diabeetus: String(localized: "Diabeetus", comment: "App icon design")
-        case .west: String(localized: "West", comment: "App icon design")
+        case .markE: String(localized: "mark-e", comment: "App icon design")
         }
     }
+
+    /// Only mark-e designs are shown in this branded build. Legacy designs remain modeled so installed icon names
+    /// can be recognized and reset safely.
+    static let pickerDesigns: [IconDesign] = [.markE]
 
     /// Its icons, in the order of the styles.
     var icons: [Icon_] { IconStyle.allCases.compactMap(icon(in:)) }
@@ -117,10 +121,10 @@ enum IconStyle: CaseIterable {
         case .shadow: String(localized: "Shadow", comment: "App icon style")
         case .circle: String(localized: "Circle", comment: "App icon style")
         case .threeD: String(localized: "3D", comment: "App icon style")
-        case .carbonSilver: String(localized: "Carbon / Silver", comment: "West app icon color scheme")
-        case .midnightIceBlue: String(localized: "Midnight / Ice Blue", comment: "West app icon color scheme")
-        case .forestMint: String(localized: "Forest / Mint", comment: "West app icon color scheme")
-        case .creamGold: String(localized: "Cream / Gold", comment: "West app icon color scheme")
+        case .carbonSilver: String(localized: "Carbon / Silver", comment: "mark-e app icon color scheme")
+        case .midnightIceBlue: String(localized: "Midnight / Ice Blue", comment: "mark-e app icon color scheme")
+        case .forestMint: String(localized: "Forest / Mint", comment: "mark-e app icon color scheme")
+        case .creamGold: String(localized: "Cream / Gold", comment: "mark-e app icon color scheme")
         }
     }
 }
@@ -129,7 +133,18 @@ enum IconStyle: CaseIterable {
     @Published private(set) var appIcon: Icon_
 
     init() {
-        appIcon = UIApplication.shared.alternateIconName.flatMap(Icon_.init(rawValue:)) ?? .primary
+        let selectedIcon = UIApplication.shared.alternateIconName.flatMap(Icon_.init(rawValue:)) ?? .primary
+        let isVisible = selectedIcon.design == .markE
+        appIcon = isVisible ? selectedIcon : .primary
+        if !isVisible {
+            Task {
+                do {
+                    try await UIApplication.shared.setAlternateIconName(nil)
+                } catch {
+                    warning(.ui, "Changing the app icon failed", error: error)
+                }
+            }
+        }
     }
 
     func setAlternateAppIcon(icon: Icon_) {

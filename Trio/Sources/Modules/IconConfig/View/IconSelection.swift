@@ -16,7 +16,8 @@ struct IconSelection: View {
 
     /// The current icon's place in the row of designs.
     private var start: UnitPoint {
-        let designs = IconDesign.allCases
+        let designs = IconDesign.pickerDesigns
+        guard designs.count > 1 else { return .center }
         let index = designs.firstIndex(of: model.appIcon.design) ?? 0
         return UnitPoint(x: CGFloat(index) / CGFloat(designs.count - 1), y: 0.5)
     }
@@ -47,7 +48,7 @@ struct IconSelection: View {
     private func designs(width: CGFloat) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 14) {
-                ForEach(IconDesign.allCases) { design in
+                ForEach(IconDesign.pickerDesigns) { design in
                     design.icon(preferring: model.appIcon.style).image
                         .resizable()
                         .frame(width: iconSize, height: iconSize)
@@ -75,7 +76,7 @@ struct IconSelection: View {
         .accessibilityLabel(Text("App Icon"))
         .accessibilityValue(Text(design.name))
         .accessibilityAdjustableAction { direction in
-            let all = IconDesign.allCases
+            let all = IconDesign.pickerDesigns
             guard let index = all.firstIndex(of: design) else { return }
             let next = direction == .increment ? index + 1 : index - 1
             if all.indices.contains(next) { scrolledDesign = all[next] }
@@ -98,7 +99,7 @@ struct IconSelection: View {
             Text(design.name)
                 .font(.title.bold())
             HStack(spacing: 10) {
-                ForEach(IconDesign.allCases) {
+                ForEach(IconDesign.pickerDesigns) {
                     Circle()
                         .fill($0 == design ? Color.primary : Color.secondary.opacity(0.5))
                         .frame(width: 6, height: 6)
